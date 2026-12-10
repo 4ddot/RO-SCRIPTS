@@ -1,0 +1,374 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+
+local TOGGLE_KEY = Enum.KeyCode.G -- toggle wall walking
+local TRANSITION = 0.15 -- how fast the up turns to a new surface
+local SURFACE_INTERVAL = 1 / 20 -- seconds between surface scans
+local RAY_LENGTH = 25 -- studs
+local DOWN_RAYS = 24 -- rays around the down fan
+local FEELER_RAYS = 9 -- rays around the wall feelers
+local FEELER_LENGTH = 2 -- studs
+local FEELER_RADIUS = 3.5 -- studs out from the character
+local FEELER_WEIGHT = 8 -- weight of the feeler normals
+local CORNER_RAYS = 8 -- rays looking past an edge
+local CORNER_LENGTH = 3 -- studs
+local CORNER_ANGLE = 20 -- degrees of turn needed to count as a corner
+local MAX_FORCE = 10000 -- cap on the walk force
+local FORCE_SCALE = 200 / 3 -- walk force per unit of speed error
+local LOST_SUPPORT_TIME = 0.5 -- seconds without a surface before normal gravity returns
+
+local enabled = false
+local up = Vector3.yAxis
+local targetUp = Vector3.yAxis
+local lostSupport = 0
+local scanElapsed = 0
+local autoRotate = nil
+local attachment = nil
+local force = nil
+local alignment = nil
+
+local function getCharacter()
+	local character = LocalPlayer.Character
+	if not character or not character.Parent then
+		return nil
+	end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return nil
+	end
+	local root = humanoid.RootPart or character.PrimaryPart or character:FindFirstChild("HumanoidRootPart")
+	if not root then
+		return nil
+	end
+	return character, humanoid, root
+end
+
+local function rayParams(character)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { character }
+	params.IgnoreWater = true
+	pcall(function()
+		params.RespectCanCollide = true
+	end)
+	return params
+end
+
+-- turns the up toward the target, including the exact 180 degree case
+local function turnToward(current, target, alpha)
+	if current:Dot(target) < -0.999 then
+		local axis = current:Cross(Vector3.yAxis)
+		if axis.Magnitude < 0.001 then
+			axis = current:Cross(Vector3.xAxis)
+		end
+		return (CFrame.fromAxisAngle(axis.Unit, math.pi * alpha) * current).Unit
+	end
+	local turned = current:Lerp(target, alpha)
+	if turned.Magnitude < 0.001 then
+		return target
+	end
+	return turned.Unit
+end
+
+local function radialFor(root)
+	local radial = root.CFrame.LookVector:Cross(up)
+	if radial.Magnitude < 0.001 then
+		radial = root.CFrame.RightVector:Cross(up)
+	end
+	if radial.Magnitude < 0.001 then
+		radial = Vector3.xAxis:Cross(up)
+	end
+	if radial.Magnitude < 0.001 then
+		radial = Vector3.zAxis:Cross(up)
+	end
+	return radial.Unit
+end
+
+-- one centre ray, a weighted fan of down rays and the feelers that see a wall coming
+local function findSurface(character, root)
+	local origin = root.Position
+	local params = rayParams(character)
+	local radial = radialFor(root)
+
+	local total = Vector3.zero
+	local weight = 0
+
+	local center = workspace:Raycast(origin, -up * RAY_LENGTH, params)
+	if center then
+		total += center.Normal
+		weight += 1
+	end
+
+	for index = 1, DOWN_RAYS do
+		local angle = math.pi * 2 * (index - 1) / DOWN_RAYS
+		local offset = CFrame.fromAxisAngle(up, angle) * radial
+		local even = index % 2 == 0
+		local startRadius = even and 2 or 3
+		local endRadius = even and 1 or 1.66666
+		local direction = (-3 * up + (endRadius - startRadius) * offset).Unit
+		local result = workspace:Raycast(origin + startRadius * offset, direction * RAY_LENGTH, params)
+		if result then
+			local rayWeight = 0.25 + 0.75 * math.abs(math.cos(angle))
+			total += result.Normal * rayWeight
+			weight += rayWeight
+		end
+	end
+
+	local apex = origin + up
+	for index = 1, FEELER_RAYS do
+		local angle = math.pi * 2 * (index - 1) / FEELER_RAYS
+		local offset = CFrame.fromAxisAngle(up, angle) * radial
+		local direction = (FEELER_RADIUS * offset - 3 * up).Unit
+		local result = workspace:Raycast(apex + 2 * direction, direction * FEELER_LENGTH, params)
+		if result then
+			total += result.Normal * FEELER_WEIGHT
+			weight += FEELER_WEIGHT
+		end
+	end
+
+	if weight > 0 and total.Magnitude > 0 then
+		return total.Unit
+	end
+	return nil
+end
+
+-- rays between where you walk and the surface, for rolling around an edge
+local function findCorner(character, root, moveDirection)
+	local tangent = moveDirection - up * moveDirection:Dot(up)
+	if tangent.Magnitude < 0.001 then
+		return nil
+	end
+	tangent = tangent.Unit
+
+	local params = rayParams(character)
+	local origin = root.Position + up
+
+	local total = Vector3.zero
+	local weight = 0
+
+	for index = 1, CORNER_RAYS do
+		local angle = math.rad(15 + 65 * (index - 1) / math.max(CORNER_RAYS - 1, 1))
+		local direction = (tangent * math.cos(angle) - up * math.sin(angle)).Unit
+		local result = workspace:Raycast(origin, direction * CORNER_LENGTH, params)
+		if result then
+			local turn = math.deg(math.acos(math.clamp(result.Normal:Dot(up), -1, 1)))
+			if turn > CORNER_ANGLE then
+				total += result.Normal
+				weight += 1
+			end
+		end
+	end
+
+	if weight > 0 and total.Magnitude > 0 then
+		return total.Unit
+	end
+	return nil
+end
+
+local function updateSurface(character, humanoid, root)
+	local found = findSurface(character, root)
+	if not found then
+		found = findCorner(character, root, humanoid.MoveDirection)
+	end
+
+	if found then
+		targetUp = found
+		lostSupport = 0
+	else
+		lostSupport += SURFACE_INTERVAL
+		if lostSupport >= LOST_SUPPORT_TIME then
+			targetUp = Vector3.yAxis
+		end
+	end
+end
+
+local function step(deltaTime)
+	if not enabled then
+		return
+	end
+
+	local character, humanoid, root = getCharacter()
+	if not character or not attachment then
+		return
+	end
+
+	scanElapsed += deltaTime
+	if scanElapsed >= SURFACE_INTERVAL then
+		scanElapsed = scanElapsed % SURFACE_INTERVAL
+		updateSurface(character, humanoid, root)
+	end
+
+	up = turnToward(up, targetUp, math.clamp(TRANSITION * deltaTime * 60, 0, 1))
+
+	local move = humanoid.MoveDirection
+	local worldMove = move - up * move:Dot(up)
+	if worldMove.Magnitude < 0.001 then
+		worldMove = Vector3.zero
+	else
+		worldMove = worldMove.Unit
+	end
+	humanoid:Move(worldMove, false)
+
+	local velocity = root.AssemblyLinearVelocity
+	local tangent = velocity - up * velocity:Dot(up)
+	local error = worldMove * humanoid.WalkSpeed - tangent
+	local walkForce = Vector3.zero
+	if error.Magnitude > 0.001 then
+		local scale = FORCE_SCALE * root.AssemblyMass * error.Magnitude / math.max(deltaTime * 60, 1)
+		walkForce = error.Unit * math.min(MAX_FORCE, scale)
+	end
+	force.Force = walkForce + workspace.Gravity * root.AssemblyMass * (Vector3.yAxis - up)
+
+	local facing = root.CFrame.LookVector
+	local flatFacing = facing - up * facing:Dot(up)
+	if worldMove.Magnitude > 0.001 then
+		flatFacing = worldMove
+	end
+	if flatFacing.Magnitude < 0.001 then
+		flatFacing = up:Cross(Vector3.xAxis)
+	end
+	if flatFacing.Magnitude < 0.001 then
+		flatFacing = up:Cross(Vector3.zAxis)
+	end
+	if flatFacing.Magnitude > 0.001 then
+		alignment.CFrame = CFrame.lookAt(Vector3.zero, flatFacing.Unit, up)
+	end
+end
+
+-- after the default camera, so the surface you are on becomes the screen's floor
+local function stepCamera()
+	if not enabled then
+		return
+	end
+
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+
+	local right = camera.CFrame.LookVector:Cross(up)
+	if right.Magnitude < 0.001 then
+		right = camera.CFrame.RightVector
+	end
+	if right.Magnitude > 0.001 then
+		camera.CFrame = CFrame.fromMatrix(camera.CFrame.Position, right.Unit, up)
+	end
+end
+
+local function destroyObjects()
+	local character, humanoid = getCharacter()
+	if humanoid and autoRotate ~= nil then
+		humanoid.AutoRotate = autoRotate
+	end
+	autoRotate = nil
+	if alignment then
+		alignment:Destroy()
+		alignment = nil
+	end
+	if force then
+		force:Destroy()
+		force = nil
+	end
+	if attachment then
+		attachment:Destroy()
+		attachment = nil
+	end
+end
+
+local function createObjects()
+	local character, humanoid, root = getCharacter()
+	if not character then
+		return
+	end
+
+	autoRotate = humanoid.AutoRotate
+	humanoid.AutoRotate = false
+
+	attachment = Instance.new("Attachment")
+	attachment.Name = "WallWalkRoot"
+	attachment.Parent = root
+
+	force = Instance.new("VectorForce")
+	force.Name = "WallWalkForce"
+	force.RelativeTo = Enum.ActuatorRelativeTo.World
+	force.ApplyAtCenterOfMass = true
+	force.Force = Vector3.zero
+	force.Attachment0 = attachment
+	force.Parent = root
+
+	alignment = Instance.new("AlignOrientation")
+	alignment.Name = "WallWalkAlignment"
+	alignment.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	alignment.Attachment0 = attachment
+	alignment.MaxTorque = 10000000
+	alignment.Responsiveness = 200
+	alignment.RigidityEnabled = false
+	alignment.Parent = root
+end
+
+local function setEnabled(state)
+	if state and not getCharacter() then
+		return
+	end
+
+	enabled = state
+	up = Vector3.yAxis
+	targetUp = Vector3.yAxis
+	lostSupport = 0
+	scanElapsed = 0
+	destroyObjects()
+
+	if enabled then
+		createObjects()
+		RunService:BindToRenderStep("WallWalkStep", Enum.RenderPriority.Character.Value, step)
+		RunService:BindToRenderStep("WallWalkCamera", Enum.RenderPriority.Camera.Value + 1, stepCamera)
+	else
+		RunService:UnbindFromRenderStep("WallWalkStep")
+		RunService:UnbindFromRenderStep("WallWalkCamera")
+	end
+end
+
+local function onCharacterAdded()
+	if not enabled then
+		return
+	end
+
+	local deadline = os.clock() + 3
+	repeat
+		local character = getCharacter()
+		if character then
+			local _, boxSize = character:GetBoundingBox()
+			if boxSize.Y > 1 or os.clock() >= deadline then
+				break
+			end
+		end
+		task.wait(0.05)
+	until os.clock() >= deadline
+
+	if not enabled then
+		return
+	end
+
+	destroyObjects()
+	up = Vector3.yAxis
+	targetUp = Vector3.yAxis
+	lostSupport = 0
+	createObjects()
+end
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed or UserInputService:GetFocusedTextBox() then
+		return
+	end
+	if input.KeyCode == TOGGLE_KEY then
+		setEnabled(not enabled)
+	end
+end)
+
+LocalPlayer.CharacterAdded:Connect(onCharacterAdded)
+LocalPlayer.CharacterRemoving:Connect(destroyObjects)
+
+print("[WALL_WALK] loaded - press " .. TOGGLE_KEY.Name .. " to toggle")
