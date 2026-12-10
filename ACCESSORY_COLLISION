@@ -24,6 +24,11 @@ local MAX_DISTANCE = 150
 local SWEEP_INTERVAL = 2
 -- Colliders built per frame, so toggling on does not hitch.
 local BUILD_BATCH = 40
+-- Collision group for your own character: it never collides with other players, so
+-- toggling off leaves their bodies and accessories untouchable, exactly as off means.
+local LOCAL_GROUP = "AccessoryCollisionLocal"
+-- Collision group for every other player's parts.
+local OTHER_GROUP = "AccessoryCollisionOthers"
 
 local enabled = false
 local building = 0
@@ -43,6 +48,34 @@ local function isAccessoryPart(part)
 		node = node.Parent
 	end
 	return false
+end
+
+local function isCollider(part)
+	return part.Name == COLLIDER_NAME
+end
+
+-- puts every part of a character in a group; only colliders keep their own
+local function applyGroup(character, group)
+	for _, descendant in ipairs(character:GetDescendants()) do
+		if descendant:IsA("BasePart") and not isCollider(descendant) then
+			pcall(function()
+				descendant.CollisionGroup = group
+			end)
+		end
+	end
+end
+
+-- your own group never collides with theirs, so off leaves players untouchable
+local function setupGroups()
+	pcall(function()
+		workspace:RegisterCollisionGroup(LOCAL_GROUP)
+	end)
+	pcall(function()
+		workspace:RegisterCollisionGroup(OTHER_GROUP)
+	end)
+	pcall(function()
+		workspace:CollisionGroupSetCollidable(LOCAL_GROUP, OTHER_GROUP, false)
+	end)
 end
 
 local function shouldHaveCollider(part)
@@ -246,6 +279,12 @@ task.spawn(function()
 end)
 
 local function onDescendantAdded(instance)
+	if not instance:IsA("BasePart") or isCollider(instance) then
+		return
+	end
+	pcall(function()
+		instance.CollisionGroup = OTHER_GROUP
+	end)
 	if not enabled or not shouldHaveCollider(instance) then
 		return
 	end
@@ -256,10 +295,24 @@ local function onDescendantAdded(instance)
 	pcall(addCollider, instance)
 end
 
+local function onLocalDescendantAdded(instance)
+	if instance:IsA("BasePart") and not isCollider(instance) then
+		pcall(function()
+			instance.CollisionGroup = LOCAL_GROUP
+		end)
+	end
+end
+
+local function onLocalCharacterAdded(character)
+	applyGroup(character, LOCAL_GROUP)
+	character.DescendantAdded:Connect(onLocalDescendantAdded)
+end
+
 local function onCharacterAdded(character)
 	if character == LocalPlayer.Character then
 		return
 	end
+	applyGroup(character, OTHER_GROUP)
 	character.DescendantAdded:Connect(onDescendantAdded)
 	if enabled then
 		buildPass(function()
@@ -277,6 +330,13 @@ local function watchPlayer(player)
 		onCharacterAdded(player.Character)
 	end
 end
+
+setupGroups()
+
+if LocalPlayer.Character then
+	onLocalCharacterAdded(LocalPlayer.Character)
+end
+LocalPlayer.CharacterAdded:Connect(onLocalCharacterAdded)
 
 for _, player in ipairs(Players:GetPlayers()) do
 	watchPlayer(player)
