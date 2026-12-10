@@ -9,7 +9,7 @@ local LocalPlayer = Players.LocalPlayer
 -- Key pressed to toggle the colliders on and off.
 local TOGGLE_KEY = Enum.KeyCode.C
 -- Seconds that must pass between two presses of the toggle key.
-local DEBOUNCE_TIME = 0.5
+local DEBOUNCE_TIME = 0.1
 -- Name given to every generated collider.
 local COLLIDER_NAME = "__AccessoryCollider"
 -- Sound played on each toggle; "" for none.
