@@ -1,3 +1,5 @@
+--made by d.alt
+
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
@@ -16,7 +18,7 @@ local CARRY_RANGE = 1 -- studs the feet must be within to descend with it
 local DEBOUNCE_TIME = 0.05 -- seconds
 local RESPAWN_TIMEOUT = 3 -- seconds to wait for a loaded body
 local PLATFORM_DIAMETER = 2 -- studs across
-local PLATFORM_THICKNESS = 0.5 -- studs
+local PLATFORM_THICKNESS = 0.25 -- studs
 local PLATFORM_ANGLE = CFrame.Angles(0, 0, math.rad(90)) -- lays the cylinder flat
 local PLATFORM_TRANSPARENCY = 0.90 -- 0 solid, 1 invisible
 local PLATFORM_COLOR = BrickColor.new("Royal purple")
