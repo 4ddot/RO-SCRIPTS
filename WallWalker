@@ -18,6 +18,8 @@ local CORNER_LENGTH = 3 -- studs
 local CORNER_ANGLE = 20 -- degrees of turn needed to count as a corner
 local MAX_FORCE = 10000 -- cap on the walk force
 local FORCE_SCALE = 200 / 3 -- walk force per unit of speed error
+local MAX_TORQUE = 100000 -- torque holding your up to the surface
+local DEBUG = false -- print the up, the move and the velocity twice a second
 local LOST_SUPPORT_TIME = 0.5 -- seconds without a surface before normal gravity returns
 
 local enabled = false
@@ -25,6 +27,7 @@ local up = Vector3.yAxis
 local targetUp = Vector3.yAxis
 local lostSupport = 0
 local scanElapsed = 0
+local debugElapsed = 0
 local autoRotate = nil
 local attachment = nil
 local force = nil
@@ -55,6 +58,53 @@ local function rayParams(character)
 		params.RespectCanCollide = true
 	end)
 	return params
+end
+
+local MOVE_KEYS = {
+	[Enum.KeyCode.W] = Vector3.new(0, 0, 1),
+	[Enum.KeyCode.S] = Vector3.new(0, 0, -1),
+	[Enum.KeyCode.A] = Vector3.new(-1, 0, 0),
+	[Enum.KeyCode.D] = Vector3.new(1, 0, 0),
+}
+
+local function keyMove()
+	local move = Vector3.zero
+	for key, direction in MOVE_KEYS do
+		if UserInputService:IsKeyDown(key) then
+			move += direction
+		end
+	end
+	return move
+end
+
+-- your keys on the surface, then the humanoid's own direction for gamepad and touch
+local function getWorldMove(humanoid, root)
+	local camera = workspace.CurrentCamera
+	local look = camera and camera.CFrame.LookVector or root.CFrame.LookVector
+	local forward = look - up * look:Dot(up)
+	if forward.Magnitude < 0.001 then
+		local rootLook = root.CFrame.LookVector
+		forward = rootLook - up * rootLook:Dot(up)
+	end
+	if forward.Magnitude < 0.001 then
+		return Vector3.zero
+	end
+	forward = forward.Unit
+	local right = forward:Cross(up)
+
+	local keys = keyMove()
+	local worldMove = Vector3.zero
+	if keys.Magnitude > 0 then
+		worldMove = forward * keys.Z + right * keys.X
+	else
+		local theirs = humanoid.MoveDirection
+		worldMove = theirs - up * theirs:Dot(up)
+	end
+
+	if worldMove.Magnitude < 0.001 then
+		return Vector3.zero
+	end
+	return worldMove.Unit
 end
 
 -- turns the up toward the target, including the exact 180 degree case
@@ -203,14 +253,10 @@ local function step(deltaTime)
 
 	up = turnToward(up, targetUp, math.clamp(TRANSITION * deltaTime * 60, 0, 1))
 
-	local move = humanoid.MoveDirection
-	local worldMove = move - up * move:Dot(up)
-	if worldMove.Magnitude < 0.001 then
-		worldMove = Vector3.zero
-	else
-		worldMove = worldMove.Unit
+	local worldMove = getWorldMove(humanoid, root)
+	if worldMove.Magnitude > 0.001 then
+		humanoid:Move(worldMove, false)
 	end
-	humanoid:Move(worldMove, false)
 
 	local velocity = root.AssemblyLinearVelocity
 	local tangent = velocity - up * velocity:Dot(up)
@@ -221,6 +267,15 @@ local function step(deltaTime)
 		walkForce = error.Unit * math.min(MAX_FORCE, scale)
 	end
 	force.Force = walkForce + workspace.Gravity * root.AssemblyMass * (Vector3.yAxis - up)
+
+	if DEBUG then
+		debugElapsed += deltaTime
+		if debugElapsed >= 0.5 then
+			debugElapsed = 0
+			print(string.format("[WallWalker] up=(%.2f,%.2f,%.2f) move=(%.2f,%.2f,%.2f) vel=(%.2f,%.2f,%.2f)",
+				up.X, up.Y, up.Z, worldMove.X, worldMove.Y, worldMove.Z, velocity.X, velocity.Y, velocity.Z))
+		end
+	end
 
 	local facing = root.CFrame.LookVector
 	local flatFacing = facing - up * facing:Dot(up)
@@ -249,12 +304,15 @@ local function stepCamera()
 		return
 	end
 
-	local right = camera.CFrame.LookVector:Cross(up)
-	if right.Magnitude < 0.001 then
-		right = camera.CFrame.RightVector
+	local look = camera.CFrame.LookVector
+	local flatUp = up - look * up:Dot(look)
+	if flatUp.Magnitude < 0.001 then
+		return
 	end
+	flatUp = flatUp.Unit
+	local right = look:Cross(flatUp)
 	if right.Magnitude > 0.001 then
-		camera.CFrame = CFrame.fromMatrix(camera.CFrame.Position, right.Unit, up)
+		camera.CFrame = CFrame.fromMatrix(camera.CFrame.Position, right.Unit, flatUp)
 	end
 end
 
@@ -303,7 +361,7 @@ local function createObjects()
 	alignment.Name = "WallWalkAlignment"
 	alignment.Mode = Enum.OrientationAlignmentMode.OneAttachment
 	alignment.Attachment0 = attachment
-	alignment.MaxTorque = 10000000
+	alignment.MaxTorque = MAX_TORQUE
 	alignment.Responsiveness = 200
 	alignment.RigidityEnabled = false
 	alignment.Parent = root
