@@ -24,11 +24,6 @@ local MAX_DISTANCE = 150
 local SWEEP_INTERVAL = 2
 -- Colliders built per frame, so toggling on does not hitch.
 local BUILD_BATCH = 40
--- Collision group for your own character: it never collides with other players, so
--- toggling off leaves their bodies and accessories untouchable, exactly as off means.
-local LOCAL_GROUP = "AccessoryCollisionLocal"
--- Collision group for every other player's parts.
-local OTHER_GROUP = "AccessoryCollisionOthers"
 
 local enabled = false
 local building = 0
@@ -54,29 +49,41 @@ local function isCollider(part)
 	return part.Name == COLLIDER_NAME
 end
 
--- puts every part of a character in a group; only colliders keep their own
-local function applyGroup(character, group)
+-- the humanoid forces the torso and head back on every state change, so keep
+-- clearing them; the colliders below are what you stand on instead
+local suppressed = setmetatable({}, { __mode = "k" })
+
+local function suppressPart(part)
+	suppressed[part] = true
+	if part.CanCollide then
+		pcall(function()
+			part.CanCollide = false
+		end)
+	end
+end
+
+local function disableBodyCollision(character)
 	for _, descendant in ipairs(character:GetDescendants()) do
-		if descendant:IsA("BasePart") and not isCollider(descendant) then
-			pcall(function()
-				descendant.CollisionGroup = group
-			end)
+		if descendant:IsA("BasePart") and not isCollider(descendant) and descendant.CanCollide then
+			suppressPart(descendant)
 		end
 	end
 end
 
--- your own group never collides with theirs, so off leaves players untouchable
-local function setupGroups()
-	pcall(function()
-		workspace:RegisterCollisionGroup(LOCAL_GROUP)
-	end)
-	pcall(function()
-		workspace:RegisterCollisionGroup(OTHER_GROUP)
-	end)
-	pcall(function()
-		workspace:CollisionGroupSetCollidable(LOCAL_GROUP, OTHER_GROUP, false)
-	end)
-end
+task.spawn(function()
+	while true do
+		task.wait()
+		for part in pairs(suppressed) do
+			if not part.Parent then
+				suppressed[part] = nil
+			elseif part.CanCollide then
+				pcall(function()
+					part.CanCollide = false
+				end)
+			end
+		end
+	end
+end)
 
 local function shouldHaveCollider(part)
 	if not part:IsA("BasePart") then
@@ -220,6 +227,7 @@ local function maintain()
 		if player ~= LocalPlayer then
 			local character = player.Character
 			if character and character.Parent then
+				disableBodyCollision(character)
 				if isInRange(character) then
 					addColliders(character)
 				else
@@ -266,6 +274,7 @@ local function setEnabled(state)
 	else
 		print("[ACCESSORY_COLLISION] disabled")
 		forEachOtherCharacter(removeColliders)
+		forEachOtherCharacter(disableBodyCollision)
 	end
 end
 
@@ -282,9 +291,9 @@ local function onDescendantAdded(instance)
 	if not instance:IsA("BasePart") or isCollider(instance) then
 		return
 	end
-	pcall(function()
-		instance.CollisionGroup = OTHER_GROUP
-	end)
+	if instance.CanCollide then
+		suppressPart(instance)
+	end
 	if not enabled or not shouldHaveCollider(instance) then
 		return
 	end
@@ -295,25 +304,18 @@ local function onDescendantAdded(instance)
 	pcall(addCollider, instance)
 end
 
-local function onLocalDescendantAdded(instance)
-	if instance:IsA("BasePart") and not isCollider(instance) then
-		pcall(function()
-			instance.CollisionGroup = LOCAL_GROUP
-		end)
-	end
-end
-
-local function onLocalCharacterAdded(character)
-	applyGroup(character, LOCAL_GROUP)
-	character.DescendantAdded:Connect(onLocalDescendantAdded)
-end
-
 local function onCharacterAdded(character)
 	if character == LocalPlayer.Character then
 		return
 	end
-	applyGroup(character, OTHER_GROUP)
+	disableBodyCollision(character)
 	character.DescendantAdded:Connect(onDescendantAdded)
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		humanoid.StateChanged:Connect(function()
+			disableBodyCollision(character)
+		end)
+	end
 	if enabled then
 		buildPass(function()
 			addColliders(character)
@@ -330,13 +332,6 @@ local function watchPlayer(player)
 		onCharacterAdded(player.Character)
 	end
 end
-
-setupGroups()
-
-if LocalPlayer.Character then
-	onLocalCharacterAdded(LocalPlayer.Character)
-end
-LocalPlayer.CharacterAdded:Connect(onLocalCharacterAdded)
 
 for _, player in ipairs(Players:GetPlayers()) do
 	watchPlayer(player)
