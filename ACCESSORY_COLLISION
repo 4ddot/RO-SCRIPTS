@@ -1,101 +1,306 @@
----made by d.alt
-
-local UserInputService = game:GetService("UserInputService")
 local Players = game:GetService("Players")
-local LP = game.Players.LocalPlayer
-local toggleKey = Enum.KeyCode.C
-local debounce = false
-local collisionPartsEnabled = false
+local UserInputService = game:GetService("UserInputService")
+local SoundService = game:GetService("SoundService")
+local AssetService = game:GetService("AssetService")
+local Debris = game:GetService("Debris")
 
--- Function to check if a part is an accessory
-local function isAccessory(part)
-    return part:IsA("Accessory") or (part.Parent and part.Parent:IsA("Accessory"))
+local LocalPlayer = Players.LocalPlayer
+
+-- Key pressed to toggle the colliders on and off.
+local TOGGLE_KEY = Enum.KeyCode.C
+-- Seconds that must pass between two presses of the toggle key.
+local DEBOUNCE_TIME = 0.5
+-- Name given to every generated collider.
+local COLLIDER_NAME = "__AccessoryCollider"
+-- Sound played on each toggle; "" for none.
+local ENABLE_SOUND_ID = "rbxassetid://452267918"
+-- true: colliders on body parts and accessories; false: accessories only.
+local INCLUDE_BODY_PARTS = true
+-- Collision fidelity used for the colliders.
+local PRECISE_FIDELITY = Enum.CollisionFidelity.PreciseConvexDecomposition
+-- Studs: players further from you than this keep no collider.
+local MAX_DISTANCE = 150
+-- Seconds between upkeep passes while the colliders are enabled.
+local SWEEP_INTERVAL = 2
+-- Colliders built per frame, so toggling on does not hitch.
+local BUILD_BATCH = 40
+
+local enabled = false
+local building = 0
+local lastToggle = 0
+
+local function isAccessoryPart(part)
+	if not part:IsA("BasePart") then
+		return false
+	end
+	local node = part.Parent
+	while node do
+		if node:IsA("Accessory") then
+			return true
+		elseif node:IsA("Model") then
+			return false
+		end
+		node = node.Parent
+	end
+	return false
 end
 
--- Function to add collision parts
-local function addCollisionParts(playerName)
-    local playerWorkspace = workspace:FindFirstChild(playerName)
-    if playerWorkspace then
-        for _, descendant in pairs(playerWorkspace:GetDescendants()) do
-            if (descendant:IsA("Part") or descendant:IsA("MeshPart")) then
-                local collider = Instance.new("Part", descendant)
-                collider.Name = "CollisionPart"
-                collider.Size = descendant.Size
-                collider.Position = descendant.Position
-                collider.Transparency = 1.0
-                local weld = Instance.new("Weld", descendant)
-                weld.Part0 = descendant
-                weld.Part1 = collider
-            end
-        end
-    end
+local function shouldHaveCollider(part)
+	if not part:IsA("BasePart") then
+		return false
+	end
+	if part.Name == COLLIDER_NAME or part.Size.Magnitude <= 0 then
+		return false
+	end
+	if part:FindFirstChild(COLLIDER_NAME) then
+		return false
+	end
+	if not INCLUDE_BODY_PARTS and not isAccessoryPart(part) then
+		return false
+	end
+	return true
 end
 
--- Function to remove collision parts
-local function removeCollisionParts(playerName)
-    local playerWorkspace = workspace:FindFirstChild(playerName)
-    if playerWorkspace then
-        for _, descendant in pairs(playerWorkspace:GetDescendants()) do
-            if descendant:IsA("Part") and descendant.Name == "CollisionPart" or descendant:IsA("MeshPart") and descendant.Name == "CollisionPart" then
-                descendant:Destroy()
-            end
-        end
-    end
+local function createCollisionShape(part)
+	if part:IsA("MeshPart") then
+		local clone = part:Clone()
+		for _, child in ipairs(clone:GetChildren()) do
+			child:Destroy()
+		end
+		clone.CollisionFidelity = PRECISE_FIDELITY
+		clone.CFrame = part.CFrame
+		return clone
+	end
+
+	local mesh = part:FindFirstChildWhichIsA("SpecialMesh")
+	if mesh and mesh.MeshId ~= "" then
+		local okContent, content = pcall(function()
+			return Content.fromUri(mesh.MeshId)
+		end)
+		local okMesh, meshPart = pcall(AssetService.CreateMeshPartAsync, AssetService, okContent and content or mesh.MeshId, {
+			CollisionFidelity = PRECISE_FIDELITY,
+		})
+		if okMesh and meshPart then
+			meshPart.Size = meshPart.Size * mesh.Scale
+			meshPart.CFrame = part.CFrame * CFrame.new(mesh.Offset)
+			return meshPart
+		end
+	end
+
+	local box = Instance.new("Part")
+	box.Size = part.Size
+	box.CFrame = part.CFrame
+	return box
 end
 
--- Function to toggle collision parts
-local function toggleCollisionParts()
-    collisionPartsEnabled = not collisionPartsEnabled
-    if collisionPartsEnabled then
-        print("Collision parts enabled")
-        local Sound = Instance.new("Sound",game:GetService("SoundService"))
-        Sound.SoundId = "rbxassetid://452267918"
-        Sound:Play()
-        -- Add collision parts for all players
-        for _, player in pairs(Players:GetPlayers()) do
-            if player ~= LP then
-                addCollisionParts(player.Name)
-            end
-        end
-    else
-        print("Collision parts disabled")
-        -- Remove collision parts for all players
-        for _, player in pairs(Players:GetPlayers()) do
-            if player ~= LP then
-                removeCollisionParts(player.Name)
-            end
-        end
-    end
+local function addCollider(part)
+	local collider = createCollisionShape(part)
+	collider.Name = COLLIDER_NAME
+	collider.Transparency = 1
+	collider.CanCollide = true
+	collider.CanTouch = true
+	collider.CanQuery = false
+	collider.Massless = true
+	collider.CastShadow = false
+	collider.Anchored = false
+	collider.TopSurface = Enum.SurfaceType.Smooth
+	collider.BottomSurface = Enum.SurfaceType.Smooth
+	collider.CollisionGroup = "Default"
+	collider.Parent = part
+
+	local weld = Instance.new("Weld")
+	weld.Name = COLLIDER_NAME .. "Weld"
+	weld.Part0 = part
+	weld.Part1 = collider
+	weld.Parent = collider
 end
 
--- Function to handle player added event
-local function onPlayerAdded(player)
-    player.CharacterAdded:Connect(function(character)
-        if collisionPartsEnabled then
-            addCollisionParts(player.Name)
-        end
-    end)
+local function addColliders(character)
+	local built = 0
+	for _, descendant in ipairs(character:GetDescendants()) do
+		if not enabled then
+			return
+		end
+		if shouldHaveCollider(descendant) then
+			local ok, err = pcall(addCollider, descendant)
+			if not ok then
+				warn("[ACCESSORY_COLLISION] could not add a collider:", err)
+			else
+				built += 1
+				if built % BUILD_BATCH == 0 then
+					task.wait()
+				end
+			end
+		end
+	end
 end
 
--- Listen for player added event
-Players.PlayerAdded:Connect(onPlayerAdded)
+local function removeColliders(character)
+	for _, descendant in ipairs(character:GetDescendants()) do
+		if descendant.Name == COLLIDER_NAME then
+			pcall(descendant.Destroy, descendant)
+		end
+	end
+end
 
--- Listen for key press to toggle collision parts
-UserInputService.InputBegan:Connect(function(input)
-    -- Check if the input is not being captured by a UI element
-    if not UserInputService:GetFocusedTextBox() then
-        if input.KeyCode == toggleKey and not debounce then
-            if LP.Character then
-                debounce = true
-                toggleCollisionParts()
-                wait(0.5) -- Add debounce time to prevent rapid toggling
-                debounce = false
-            end
-        end
-    end
+local function forEachOtherCharacter(callback)
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer then
+			local character = player.Character
+			if character and character.Parent then
+				callback(character)
+			end
+		end
+	end
+end
+
+local function getPosition(character)
+	local root = character.PrimaryPart or character:FindFirstChild("HumanoidRootPart")
+	return root and root.Position or nil
+end
+
+local function isInRange(character)
+	local mine = LocalPlayer.Character and getPosition(LocalPlayer.Character)
+	if not mine then
+		return true
+	end
+	local theirs = getPosition(character)
+	if not theirs then
+		return true
+	end
+	return (mine - theirs).Magnitude <= MAX_DISTANCE
+end
+
+local function forEachTarget(callback)
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer then
+			local character = player.Character
+			if character and character.Parent and isInRange(character) then
+				callback(character)
+			end
+		end
+	end
+end
+
+local function maintain()
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer then
+			local character = player.Character
+			if character and character.Parent then
+				if isInRange(character) then
+					addColliders(character)
+				else
+					removeColliders(character)
+				end
+			end
+		end
+	end
+end
+
+local function playToggleSound()
+	if ENABLE_SOUND_ID == "" then
+		return
+	end
+	local sound = Instance.new("Sound")
+	sound.Name = "AccessoryCollisionToggle"
+	sound.SoundId = ENABLE_SOUND_ID
+	sound.Volume = 0.5
+	sound.Parent = SoundService
+	sound:Play()
+	Debris:AddItem(sound, 3)
+end
+
+local function buildPass(targets)
+	if building > 0 then
+		return
+	end
+	building += 1
+	local ok, err = pcall(targets)
+	building -= 1
+	if not ok then
+		warn("[ACCESSORY_COLLISION] build pass failed:", err)
+	end
+end
+
+local function setEnabled(state)
+	enabled = state
+	if enabled then
+		print("[ACCESSORY_COLLISION] enabled")
+		playToggleSound()
+		buildPass(function()
+			forEachTarget(addColliders)
+		end)
+	else
+		print("[ACCESSORY_COLLISION] disabled")
+		forEachOtherCharacter(removeColliders)
+	end
+end
+
+task.spawn(function()
+	while true do
+		task.wait(SWEEP_INTERVAL)
+		if enabled then
+			buildPass(maintain)
+		end
+	end
 end)
 
--- Main loop (optional if you want to continuously add collision parts)
-while true do
-    wait(0.5)
+local function onDescendantAdded(instance)
+	if not enabled or not shouldHaveCollider(instance) then
+		return
+	end
+	local character = instance:FindFirstAncestorOfClass("Model")
+	if character and not isInRange(character) then
+		return
+	end
+	pcall(addCollider, instance)
 end
+
+local function onCharacterAdded(character)
+	if character == LocalPlayer.Character then
+		return
+	end
+	character.DescendantAdded:Connect(onDescendantAdded)
+	if enabled then
+		buildPass(function()
+			addColliders(character)
+		end)
+	end
+end
+
+local function watchPlayer(player)
+	if player == LocalPlayer then
+		return
+	end
+	player.CharacterAdded:Connect(onCharacterAdded)
+	if player.Character then
+		onCharacterAdded(player.Character)
+	end
+end
+
+for _, player in ipairs(Players:GetPlayers()) do
+	watchPlayer(player)
+end
+Players.PlayerAdded:Connect(watchPlayer)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed or input.KeyCode ~= TOGGLE_KEY then
+		return
+	end
+	if UserInputService:GetFocusedTextBox() then
+		return
+	end
+	if not LocalPlayer.Character then
+		return
+	end
+
+	local now = os.clock()
+	if now - lastToggle < DEBOUNCE_TIME then
+		return
+	end
+	lastToggle = now
+
+	setEnabled(not enabled)
+end)
+
+print("[ACCESSORY_COLLISION] loaded - press " .. TOGGLE_KEY.Name .. " to toggle")

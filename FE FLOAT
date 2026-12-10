@@ -1,84 +1,325 @@
----made by d.alt
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local SoundService = game:GetService("SoundService")
+local Debris = game:GetService("Debris")
 
-local player = game.Players.LocalPlayer
-local mouse = player:GetMouse()
-local character = player.Character
-local UIS = game:GetService("UserInputService")
-local float = false
-local part = nil
-local moveSpeed = 0.2 -- Adjust as needed
-local isMovingUp = false
-local isMovingDown = false
+local LocalPlayer = Players.LocalPlayer
 
-local function deletePart()
-    if part then
-        part:Destroy()
-        part = nil
-    end
+local UP_KEY = Enum.KeyCode.E -- float up (hold)
+local DOWN_KEY = Enum.KeyCode.Q -- float down (hold)
+local LEVEL_KEY = Enum.KeyCode.R -- re-level
+local TOGGLE_KEY = Enum.KeyCode.F -- toggle (middle mouse too)
+local MOVE_SPEED = 12 -- studs per second
+local LEVEL_RAY_LENGTH = 6 -- studs below the feet
+local DEBOUNCE_TIME = 0.25 -- seconds
+local RESPAWN_TIMEOUT = 3 -- seconds to wait for a loaded body
+local PLATFORM_SIZE = Vector3.new(4, 0.5, 4) -- width, thickness, depth
+local PLATFORM_FITS_AVATAR = true -- widen to the footprint
+local PLATFORM_PADDING = 1.5 -- studs per side
+local PLATFORM_FOLLOWS_SPEED = true -- grow with distance covered per frame
+local PLATFORM_SPEED_MARGIN = 1 -- extra studs
+local PLATFORM_MAX_SIZE = 40 -- studs
+local PLATFORM_TRANSPARENCY = 0.85 -- 0 solid, 1 invisible
+local PLATFORM_COLOR = BrickColor.new("Royal purple")
+local PLATFORM_MATERIAL = Enum.Material.Neon
+local SOUND_ID = "rbxassetid://232127604" -- "" for none
+
+local enabled = false
+local height = nil
+local platform = nil
+local lastToggle = 0
+local lastRootPosition = nil
+
+local function getCharacter()
+	local character = LocalPlayer.Character
+	if not character or not character.Parent then
+		return nil
+	end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return nil
+	end
+	local root = humanoid.RootPart or character.PrimaryPart or character:FindFirstChild("HumanoidRootPart")
+	if not root then
+		return nil
+	end
+	return character, root
 end
 
-local function spawnPart()
-    part = Instance.new("Part")
-    part.Anchored = true
-    part.Size = Vector3.new(3,0.6,3)
-    part.Transparency = 0.90
-    part.Material = Enum.Material.Neon
-    part.BrickColor = BrickColor.new("Royal purple")
-    part.TopSurface = Enum.SurfaceType.Smooth
-    part.BottomSurface = Enum.SurfaceType.Smooth
-    part.Parent = workspace
+-- ground plane from HipHeight/RigType
+local function groundPlane(character, humanoid, root)
+	local legHeight = 0
+	if humanoid.RigType == Enum.HumanoidRigType.R6 then
+		local leg = character:FindFirstChild("Left Leg") or character:FindFirstChild("LeftLeg")
+		if leg then
+			legHeight = leg.Size.Y
+		end
+	end
+	return root.Position.Y - (0.5 * root.Size.Y + humanoid.HipHeight + legHeight)
 end
 
-local function doFloat()
-    if part and character and character:FindFirstChild("Humanoid") then
-        if character.Humanoid.MoveDirection.magnitude == 0 then -- Check if the character is not moving
-            return -- If not moving, do not update the part's position
-        end
-        part.Position = character.HumanoidRootPart.Position + Vector3.new(0,-2.99950,0)
-    end
+local function level(character, root)
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local boxCFrame, boxSize = character:GetBoundingBox()
+	local feetY = boxCFrame.Position.Y - boxSize.Y / 2
+	local originY = math.max(root.Position.Y, feetY)
+	local origin = Vector3.new(root.Position.X, originY, root.Position.Z)
+	local direction = Vector3.new(0, -(originY - feetY) - LEVEL_RAY_LENGTH, 0)
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { character, platform }
+	params.IgnoreWater = false
+	pcall(function()
+		params.RespectCanCollide = true
+	end)
+
+	local result = workspace:Raycast(origin, direction, params)
+	if result then
+		height = result.Position.Y
+		return
+	end
+
+	height = feetY
+	if humanoid then
+		local planeY = groundPlane(character, humanoid, root)
+		if planeY >= feetY - boxSize.Y and planeY <= feetY + boxSize.Y then
+			height = planeY
+		end
+	end
 end
 
-UIS.InputBegan:Connect(function(input)
-    if input.KeyCode == Enum.KeyCode.E and not UIS:GetFocusedTextBox() then
-        if float then
-            isMovingUp = true
-        end
-    elseif input.KeyCode == Enum.KeyCode.Q and not UIS:GetFocusedTextBox() then
-        if float then
-            isMovingDown = true
-        end
-    elseif input.UserInputType == Enum.UserInputType.MouseButton3 then
-        float = not float
-        if not float then
-            deletePart()
-        end
-    end
+local function neededPlatformSize(character, stepDistance)
+	local base = PLATFORM_SIZE
+	if PLATFORM_FITS_AVATAR then
+		local _, boxSize = character:GetBoundingBox()
+		base = Vector3.new(
+			math.max(base.X, boxSize.X + PLATFORM_PADDING),
+			base.Y,
+			math.max(base.Z, boxSize.Z + PLATFORM_PADDING)
+		)
+	end
+	if not PLATFORM_FOLLOWS_SPEED then
+		return base
+	end
+	local reach = 2 * (stepDistance + PLATFORM_SPEED_MARGIN)
+	return Vector3.new(
+		math.min(PLATFORM_MAX_SIZE, math.max(base.X, reach)),
+		base.Y,
+		math.min(PLATFORM_MAX_SIZE, math.max(base.Z, reach))
+	)
+end
+
+local function placePlatform(root)
+	if not platform or not platform.Parent or not height then
+		return
+	end
+	platform.CFrame = CFrame.new(root.Position.X, height - platform.Size.Y / 2, root.Position.Z)
+end
+
+local function createPlatform(character, root)
+	local part = Instance.new("Part")
+	part.Name = "FloatPlatform"
+	part.Anchored = true
+	part.CanCollide = true
+	part.CanQuery = false
+	part.CanTouch = true
+	part.CastShadow = false
+	part.Size = neededPlatformSize(character, 0)
+	part.Transparency = PLATFORM_TRANSPARENCY
+	part.BrickColor = PLATFORM_COLOR
+	part.Material = PLATFORM_MATERIAL
+	part.TopSurface = Enum.SurfaceType.Smooth
+	part.BottomSurface = Enum.SurfaceType.Smooth
+	if height then
+		part.CFrame = CFrame.new(root.Position.X, height - part.Size.Y / 2, root.Position.Z)
+	end
+	part.Parent = workspace
+	platform = part
+	placePlatform(root)
+end
+
+local function destroyPlatform()
+	if platform then
+		platform:Destroy()
+		platform = nil
+	end
+end
+
+local function playSound()
+	if SOUND_ID == "" then
+		return
+	end
+	local sound = Instance.new("Sound")
+	sound.SoundId = SOUND_ID
+	sound.Volume = 0.5
+	sound.Parent = SoundService
+	sound:Play()
+	Debris:AddItem(sound, 3)
+end
+
+local function setEnabled(state)
+	local character, root = getCharacter()
+	if state and not character then
+		return
+	end
+
+	enabled = state
+	lastRootPosition = nil
+
+	if enabled then
+		print("[FE_FLOAT] enabled")
+		playSound()
+		destroyPlatform()
+		level(character, root)
+		createPlatform(character, root)
+	else
+		print("[FE_FLOAT] disabled")
+		destroyPlatform()
+		height = nil
+	end
+end
+
+local function toggle()
+	local now = os.clock()
+	if now - lastToggle < DEBOUNCE_TIME then
+		return
+	end
+	lastToggle = now
+	setEnabled(not enabled)
+end
+
+local function relevel()
+	if not enabled then
+		return
+	end
+	local character, root = getCharacter()
+	if character then
+		level(character, root)
+		placePlatform(root)
+	end
+end
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed or UserInputService:GetFocusedTextBox() then
+		return
+	end
+
+	if input.UserInputType == Enum.UserInputType.MouseButton3 then
+		toggle()
+		return
+	end
+
+	if input.KeyCode == TOGGLE_KEY then
+		toggle()
+	elseif input.KeyCode == LEVEL_KEY then
+		relevel()
+	end
 end)
 
-UIS.InputEnded:Connect(function(input)
-    if input.KeyCode == Enum.KeyCode.E then
-        isMovingUp = false
-    elseif input.KeyCode == Enum.KeyCode.Q then
-        isMovingDown = false
-    end
+RunService.RenderStepped:Connect(function(deltaTime)
+	if not enabled then
+		return
+	end
+
+	local character, root = getCharacter()
+	if not character then
+		lastRootPosition = nil
+		destroyPlatform()
+		return
+	end
+
+	if not height then
+		level(character, root)
+	end
+
+	if not platform or not platform.Parent then
+		createPlatform(character, root)
+	end
+
+	local stepDistance = 0
+	if lastRootPosition then
+		stepDistance = (root.Position - lastRootPosition).Magnitude
+	end
+	lastRootPosition = root.Position
+
+	local needed = neededPlatformSize(character, stepDistance)
+	if needed.X > platform.Size.X or needed.Z > platform.Size.Z then
+		platform.Size = Vector3.new(
+			math.max(needed.X, platform.Size.X),
+			needed.Y,
+			math.max(needed.Z, platform.Size.Z)
+		)
+	else
+		platform.Size = platform.Size:Lerp(needed, 0.2)
+	end
+
+	if not UserInputService:GetFocusedTextBox() then
+		if UserInputService:IsKeyDown(UP_KEY) then
+			height += MOVE_SPEED * deltaTime
+		elseif UserInputService:IsKeyDown(DOWN_KEY) then
+			height -= MOVE_SPEED * deltaTime
+		end
+	end
+
+	placePlatform(root)
 end)
 
-local Sound = Instance.new("Sound", game:GetService("SoundService"))
-Sound.SoundId = "rbxassetid://232127604"
-Sound.Volume = 0.5
-Sound:Play()
+local preSimulation = RunService.PreSimulation or RunService.Stepped
 
-while true do
-    if float and character then
-        if not part then
-            spawnPart()
-        end
-        doFloat()
-    end
-    if isMovingUp then
-        part.Position = part.Position + Vector3.new(0, moveSpeed, 0) -- Move the part up
-    elseif isMovingDown then
-        part.Position = part.Position - Vector3.new(0, moveSpeed, 0) -- Move the part down
-    end
-    wait()
+preSimulation:Connect(function()
+	if not enabled or not platform or not height then
+		return
+	end
+	local character, root = getCharacter()
+	if character then
+		placePlatform(root)
+	end
+end)
+
+local function waitForBody()
+	local deadline = os.clock() + RESPAWN_TIMEOUT
+	repeat
+		local character, root = getCharacter()
+		if character then
+			local _, boxSize = character:GetBoundingBox()
+			if boxSize.Y > 1 or os.clock() >= deadline then
+				return character, root
+			end
+		end
+		task.wait(0.05)
+	until os.clock() >= deadline
+	return getCharacter()
 end
+
+local function onCharacterAdded()
+	if not enabled then
+		return
+	end
+
+	local character, root = waitForBody()
+	if not enabled then
+		return
+	end
+
+	if character then
+		lastRootPosition = nil
+		destroyPlatform()
+		level(character, root)
+		createPlatform(character, root)
+		task.wait(0.2)
+		local settled, settledRoot = getCharacter()
+		if enabled and settled then
+			level(settled, settledRoot)
+			placePlatform(settledRoot)
+		end
+	end
+end
+
+LocalPlayer.CharacterAdded:Connect(onCharacterAdded)
+LocalPlayer.CharacterRemoving:Connect(function()
+	destroyPlatform()
+	height = nil
+	lastRootPosition = nil
+end)
