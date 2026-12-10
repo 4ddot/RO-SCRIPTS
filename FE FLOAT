@@ -15,8 +15,10 @@ local LEVEL_RAY_LENGTH = 0 -- studs below the feet
 local CARRY_RANGE = 1 -- studs the feet must be within to descend with it
 local DEBOUNCE_TIME = 0.05 -- seconds
 local RESPAWN_TIMEOUT = 3 -- seconds to wait for a loaded body
-local PLATFORM_SIZE = Vector3.new(4, 0.5, 4) -- width, thickness, depth
-local PLATFORM_TRANSPARENCY = 0.85 -- 0 solid, 1 invisible
+local PLATFORM_DIAMETER = 2 -- studs across
+local PLATFORM_THICKNESS = 0.5 -- studs
+local PLATFORM_ANGLE = CFrame.Angles(0, 0, math.rad(90)) -- lays the cylinder flat
+local PLATFORM_TRANSPARENCY = 0.90 -- 0 solid, 1 invisible
 local PLATFORM_COLOR = BrickColor.new("Royal purple")
 local PLATFORM_MATERIAL = Enum.Material.Neon
 local SOUND_ID = "rbxassetid://232127604" -- plays once on inject; "" for none
@@ -98,7 +100,7 @@ local function placePlatform(root)
 	if not platform or not platform.Parent or not height then
 		return
 	end
-	platform.CFrame = CFrame.new(root.Position.X, height - platform.Size.Y / 2, root.Position.Z)
+	platform.CFrame = CFrame.new(root.Position.X, height - PLATFORM_THICKNESS / 2, root.Position.Z) * PLATFORM_ANGLE
 end
 
 -- descend with the platform instead of free-falling into it each frame
@@ -119,14 +121,15 @@ local function createPlatform(character, root)
 	part.CanQuery = false
 	part.CanTouch = true
 	part.CastShadow = false
-	part.Size = PLATFORM_SIZE
+	part.Shape = Enum.PartType.Cylinder
+	part.Size = Vector3.new(PLATFORM_THICKNESS, PLATFORM_DIAMETER, PLATFORM_DIAMETER)
 	part.Transparency = PLATFORM_TRANSPARENCY
 	part.BrickColor = PLATFORM_COLOR
 	part.Material = PLATFORM_MATERIAL
 	part.TopSurface = Enum.SurfaceType.Smooth
 	part.BottomSurface = Enum.SurfaceType.Smooth
 	if height then
-		part.CFrame = CFrame.new(root.Position.X, height - part.Size.Y / 2, root.Position.Z)
+		part.CFrame = CFrame.new(root.Position.X, height - PLATFORM_THICKNESS / 2, root.Position.Z) * PLATFORM_ANGLE
 	end
 	part.Parent = workspace
 	platform = part
