@@ -11,7 +11,8 @@ local DOWN_KEY = Enum.KeyCode.Q -- float down (hold)
 local LEVEL_KEY = Enum.KeyCode.R -- re-level to the feet
 local TOGGLE_KEY = Enum.KeyCode.F -- toggle (middle mouse too)
 local MOVE_SPEED = 12 -- studs per second
-local LEVEL_RAY_LENGTH = 6 -- studs below the feet
+local LEVEL_RAY_LENGTH = 0 -- studs below the feet
+local CARRY_RANGE = 1 -- studs the feet must be within to descend with it
 local DEBOUNCE_TIME = 0.05 -- seconds
 local RESPAWN_TIMEOUT = 3 -- seconds to wait for a loaded body
 local PLATFORM_SIZE = Vector3.new(4, 0.5, 4) -- width, thickness, depth
@@ -98,6 +99,16 @@ local function placePlatform(root)
 		return
 	end
 	platform.CFrame = CFrame.new(root.Position.X, height - platform.Size.Y / 2, root.Position.Z)
+end
+
+-- descend with the platform instead of free-falling into it each frame
+local function pushDown(character, root)
+	local feetY = boxBottom(character)
+	if feetY < height - CARRY_RANGE or feetY > height + CARRY_RANGE then
+		return
+	end
+	local velocity = root.AssemblyLinearVelocity
+	root.AssemblyLinearVelocity = Vector3.new(velocity.X, -MOVE_SPEED, velocity.Z)
 end
 
 local function createPlatform(character, root)
@@ -222,6 +233,7 @@ RunService.RenderStepped:Connect(function(deltaTime)
 			height += MOVE_SPEED * deltaTime
 		elseif UserInputService:IsKeyDown(DOWN_KEY) then
 			height -= MOVE_SPEED * deltaTime
+			pushDown(character, root)
 		end
 	end
 
