@@ -8,28 +8,23 @@ local LocalPlayer = Players.LocalPlayer
 
 local UP_KEY = Enum.KeyCode.E -- float up (hold)
 local DOWN_KEY = Enum.KeyCode.Q -- float down (hold)
-local LEVEL_KEY = Enum.KeyCode.R -- re-level
+local LEVEL_KEY = Enum.KeyCode.R -- re-level to the feet
 local TOGGLE_KEY = Enum.KeyCode.F -- toggle (middle mouse too)
 local MOVE_SPEED = 12 -- studs per second
 local LEVEL_RAY_LENGTH = 6 -- studs below the feet
+local CARRY_RANGE = 1 -- studs the feet must be within to ride down
 local DEBOUNCE_TIME = 0.25 -- seconds
 local RESPAWN_TIMEOUT = 3 -- seconds to wait for a loaded body
 local PLATFORM_SIZE = Vector3.new(4, 0.5, 4) -- width, thickness, depth
-local PLATFORM_FITS_AVATAR = true -- widen to the footprint
-local PLATFORM_PADDING = 1.5 -- studs per side
-local PLATFORM_FOLLOWS_SPEED = true -- grow with distance covered per frame
-local PLATFORM_SPEED_MARGIN = 1 -- extra studs
-local PLATFORM_MAX_SIZE = 40 -- studs
 local PLATFORM_TRANSPARENCY = 0.85 -- 0 solid, 1 invisible
 local PLATFORM_COLOR = BrickColor.new("Royal purple")
 local PLATFORM_MATERIAL = Enum.Material.Neon
-local SOUND_ID = "rbxassetid://232127604" -- "" for none
+local SOUND_ID = "rbxassetid://232127604" -- plays once on inject; "" for none
 
 local enabled = false
 local height = nil
 local platform = nil
 local lastToggle = 0
-local lastRootPosition = nil
 
 local function getCharacter()
 	local character = LocalPlayer.Character
@@ -47,8 +42,8 @@ local function getCharacter()
 	return character, root
 end
 
--- ground plane from HipHeight/RigType
-local function groundPlane(character, humanoid, root)
+-- hips above the feet, from HipHeight/RigType
+local function hipsAboveFeet(character, humanoid, root)
 	local legHeight = 0
 	if humanoid.RigType == Enum.HumanoidRigType.R6 then
 		local leg = character:FindFirstChild("Left Leg") or character:FindFirstChild("LeftLeg")
@@ -56,13 +51,22 @@ local function groundPlane(character, humanoid, root)
 			legHeight = leg.Size.Y
 		end
 	end
-	return root.Position.Y - (0.5 * root.Size.Y + humanoid.HipHeight + legHeight)
+	return 0.5 * root.Size.Y + humanoid.HipHeight + legHeight
+end
+
+-- ground plane from HipHeight/RigType
+local function groundPlane(character, humanoid, root)
+	return root.Position.Y - hipsAboveFeet(character, humanoid, root)
+end
+
+local function boxBottom(character)
+	local boxCFrame, boxSize = character:GetBoundingBox()
+	return boxCFrame.Position.Y - boxSize.Y / 2, boxSize
 end
 
 local function level(character, root)
 	local humanoid = character:FindFirstChildOfClass("Humanoid")
-	local boxCFrame, boxSize = character:GetBoundingBox()
-	local feetY = boxCFrame.Position.Y - boxSize.Y / 2
+	local feetY, boxSize = boxBottom(character)
 	local originY = math.max(root.Position.Y, feetY)
 	local origin = Vector3.new(root.Position.X, originY, root.Position.Z)
 	local direction = Vector3.new(0, -(originY - feetY) - LEVEL_RAY_LENGTH, 0)
@@ -90,32 +94,25 @@ local function level(character, root)
 	end
 end
 
-local function neededPlatformSize(character, stepDistance)
-	local base = PLATFORM_SIZE
-	if PLATFORM_FITS_AVATAR then
-		local _, boxSize = character:GetBoundingBox()
-		base = Vector3.new(
-			math.max(base.X, boxSize.X + PLATFORM_PADDING),
-			base.Y,
-			math.max(base.Z, boxSize.Z + PLATFORM_PADDING)
-		)
-	end
-	if not PLATFORM_FOLLOWS_SPEED then
-		return base
-	end
-	local reach = 2 * (stepDistance + PLATFORM_SPEED_MARGIN)
-	return Vector3.new(
-		math.min(PLATFORM_MAX_SIZE, math.max(base.X, reach)),
-		base.Y,
-		math.min(PLATFORM_MAX_SIZE, math.max(base.Z, reach))
-	)
-end
-
 local function placePlatform(root)
 	if not platform or not platform.Parent or not height then
 		return
 	end
 	platform.CFrame = CFrame.new(root.Position.X, height - platform.Size.Y / 2, root.Position.Z)
+end
+
+-- lowering the platform leaves you unsupported, so you fall to it each frame
+local function carryDown(character, root)
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		return
+	end
+	local feetY = boxBottom(character)
+	if feetY < height - CARRY_RANGE or feetY > height + CARRY_RANGE then
+		return
+	end
+	root.CFrame = CFrame.new(root.Position.X, height + hipsAboveFeet(character, humanoid, root), root.Position.Z)
+	root.AssemblyLinearVelocity = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z)
 end
 
 local function createPlatform(character, root)
@@ -126,7 +123,7 @@ local function createPlatform(character, root)
 	part.CanQuery = false
 	part.CanTouch = true
 	part.CastShadow = false
-	part.Size = neededPlatformSize(character, 0)
+	part.Size = PLATFORM_SIZE
 	part.Transparency = PLATFORM_TRANSPARENCY
 	part.BrickColor = PLATFORM_COLOR
 	part.Material = PLATFORM_MATERIAL
@@ -166,11 +163,9 @@ local function setEnabled(state)
 	end
 
 	enabled = state
-	lastRootPosition = nil
 
 	if enabled then
 		print("[FE_FLOAT] enabled")
-		playSound()
 		destroyPlatform()
 		level(character, root)
 		createPlatform(character, root)
@@ -196,7 +191,7 @@ local function relevel()
 	end
 	local character, root = getCharacter()
 	if character then
-		level(character, root)
+		height = boxBottom(character)
 		placePlatform(root)
 	end
 end
@@ -225,7 +220,6 @@ RunService.RenderStepped:Connect(function(deltaTime)
 
 	local character, root = getCharacter()
 	if not character then
-		lastRootPosition = nil
 		destroyPlatform()
 		return
 	end
@@ -238,28 +232,12 @@ RunService.RenderStepped:Connect(function(deltaTime)
 		createPlatform(character, root)
 	end
 
-	local stepDistance = 0
-	if lastRootPosition then
-		stepDistance = (root.Position - lastRootPosition).Magnitude
-	end
-	lastRootPosition = root.Position
-
-	local needed = neededPlatformSize(character, stepDistance)
-	if needed.X > platform.Size.X or needed.Z > platform.Size.Z then
-		platform.Size = Vector3.new(
-			math.max(needed.X, platform.Size.X),
-			needed.Y,
-			math.max(needed.Z, platform.Size.Z)
-		)
-	else
-		platform.Size = platform.Size:Lerp(needed, 0.2)
-	end
-
 	if not UserInputService:GetFocusedTextBox() then
 		if UserInputService:IsKeyDown(UP_KEY) then
 			height += MOVE_SPEED * deltaTime
 		elseif UserInputService:IsKeyDown(DOWN_KEY) then
 			height -= MOVE_SPEED * deltaTime
+			carryDown(character, root)
 		end
 	end
 
@@ -304,7 +282,6 @@ local function onCharacterAdded()
 	end
 
 	if character then
-		lastRootPosition = nil
 		destroyPlatform()
 		level(character, root)
 		createPlatform(character, root)
@@ -321,5 +298,6 @@ LocalPlayer.CharacterAdded:Connect(onCharacterAdded)
 LocalPlayer.CharacterRemoving:Connect(function()
 	destroyPlatform()
 	height = nil
-	lastRootPosition = nil
 end)
+
+playSound()
