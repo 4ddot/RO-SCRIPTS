@@ -11,7 +11,9 @@ local LocalPlayer = Players.LocalPlayer
 local UP_KEY = Enum.KeyCode.E -- float up (hold)
 local DOWN_KEY = Enum.KeyCode.Q -- float down (hold)
 local LEVEL_KEY = Enum.KeyCode.R -- re-level to the feet
-local TOGGLE_KEY = Enum.KeyCode.F -- toggle (middle mouse too)
+-- Toggle: one input only. A mouse button is Enum.UserInputType.MouseButton3 (or
+-- MouseButton1/MouseButton2); a key is Enum.KeyCode.F.
+local TOGGLE_KEY = Enum.UserInputType.MouseButton3
 local MOVE_SPEED = 12 -- studs per second
 local LEVEL_RAY_LENGTH = 0 -- studs below the feet
 local CARRY_RANGE = 1 -- studs the feet must be within to descend with it
@@ -202,14 +204,12 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
 		return
 	end
 
-	if input.UserInputType == Enum.UserInputType.MouseButton3 then
+	if input.UserInputType == TOGGLE_KEY or input.KeyCode == TOGGLE_KEY then
 		toggle()
 		return
 	end
 
-	if input.KeyCode == TOGGLE_KEY then
-		toggle()
-	elseif input.KeyCode == LEVEL_KEY then
+	if input.KeyCode == LEVEL_KEY then
 		relevel()
 	end
 end)
