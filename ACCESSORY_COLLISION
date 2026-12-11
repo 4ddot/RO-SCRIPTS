@@ -24,14 +24,16 @@ local COLLISION_FIDELITY = Enum.CollisionFidelity.PreciseConvexDecomposition
 local PRECISE_HATS = true
 -- Studs: players further from you than this keep no collider.
 local MAX_DISTANCE = 150
--- Seconds between upkeep passes while the colliders are enabled.
-local SWEEP_INTERVAL = 2
--- Colliders built per frame, so toggling on does not hitch.
-local BUILD_BATCH = 40
+-- Colliders built per build tick, so nothing is ever built in one frame.
+local BUILD_BATCH = 2
+-- Seconds between build ticks.
+local BUILD_INTERVAL = 0.1
+-- Seconds between two precise hat meshes.
+local MESH_INTERVAL = 0.2
 
 local enabled = false
-local building = 0
 local lastToggle = 0
+local preciseQueue = {}
 
 print("[ACCESSORY_COLLISION] loaded - press " .. TOGGLE_KEY.Name .. " to toggle")
 
@@ -178,7 +180,7 @@ local function finishCollider(part, shape)
 	if not shape then
 		shape = boxShape(part)
 	end
-	if not enabled or not part.Parent or part:FindFirstChild(COLLIDER_NAME) then
+	if not part.Parent or part:FindFirstChild(COLLIDER_NAME) then
 		shape:Destroy()
 		return
 	end
@@ -186,7 +188,7 @@ local function finishCollider(part, shape)
 	local collider = shape
 	collider.Name = COLLIDER_NAME
 	collider.Transparency = 1
-	collider.CanCollide = true
+	collider.CanCollide = enabled
 	collider.CanTouch = true
 	collider.CanQuery = false
 	collider.Massless = true
@@ -204,50 +206,47 @@ local function finishCollider(part, shape)
 	weld.Parent = collider
 end
 
--- body parts take a box at once; a hat's precise mesh is built on its own thread so a
--- slow asset can never hold up the toggle
+-- body parts take a box at once; a hat's precise mesh waits its turn in the queue
+local function queuePrecise(part)
+	for _, queued in ipairs(preciseQueue) do
+		if queued == part then
+			return false
+		end
+	end
+	preciseQueue[#preciseQueue + 1] = part
+	return true
+end
+
 local function addCollider(part)
 	if PRECISE_HATS and isAccessoryPart(part) then
-		task.spawn(function()
-			local ok, err = pcall(function()
-				finishCollider(part, createPreciseShape(part))
+		return queuePrecise(part)
+	end
+	finishCollider(part, boxShape(part))
+	return true
+end
+
+local function setCollidersEnabled(character, state)
+	for _, descendant in ipairs(character:GetDescendants()) do
+		if descendant.Name == COLLIDER_NAME and descendant.CanCollide ~= state then
+			pcall(function()
+				descendant.CanCollide = state
 			end)
+		end
+	end
+end
+
+task.spawn(function()
+	while true do
+		task.wait(MESH_INTERVAL)
+		local part = table.remove(preciseQueue, 1)
+		if part and part.Parent and not part:FindFirstChild(COLLIDER_NAME) then
+			local ok, err = pcall(finishCollider, part, createPreciseShape(part))
 			if not ok then
 				warn("[ACCESSORY_COLLISION] precise collider failed:", err)
 			end
-		end)
-		return
-	end
-	finishCollider(part, boxShape(part))
-end
-
-local function addColliders(character)
-	local built = 0
-	for _, descendant in ipairs(character:GetDescendants()) do
-		if not enabled then
-			return
-		end
-		if shouldHaveCollider(descendant) then
-			local ok, err = pcall(addCollider, descendant)
-			if not ok then
-				warn("[ACCESSORY_COLLISION] could not add a collider:", err)
-			else
-				built += 1
-				if built % BUILD_BATCH == 0 then
-					task.wait()
-				end
-			end
 		end
 	end
-end
-
-local function removeColliders(character)
-	for _, descendant in ipairs(character:GetDescendants()) do
-		if descendant.Name == COLLIDER_NAME then
-			pcall(descendant.Destroy, descendant)
-		end
-	end
-end
+end)
 
 local function forEachOtherCharacter(callback)
 	for _, player in ipairs(Players:GetPlayers()) do
@@ -277,12 +276,27 @@ local function isInRange(character)
 	return (mine - theirs).Magnitude <= MAX_DISTANCE
 end
 
-local function forEachTarget(callback)
+-- builds at most BUILD_BATCH missing colliders, so a full set appears in small steps
+local function buildTick()
+	local budget = BUILD_BATCH
 	for _, player in ipairs(Players:GetPlayers()) do
+		if budget <= 0 then
+			return
+		end
 		if player ~= LocalPlayer then
 			local character = player.Character
-			if character and character.Parent and isInRange(character) then
-				callback(character)
+			if character and character.Parent then
+				for _, descendant in ipairs(character:GetDescendants()) do
+					if budget <= 0 then
+						return
+					end
+					if shouldHaveCollider(descendant) then
+						local ok, added = pcall(addCollider, descendant)
+						if ok and added then
+							budget -= 1
+						end
+					end
+				end
 			end
 		end
 	end
@@ -294,14 +308,11 @@ local function maintain()
 			local character = player.Character
 			if character and character.Parent then
 				disableBodyCollision(character)
-				if isInRange(character) then
-					addColliders(character)
-				else
-					removeColliders(character)
-				end
+				setCollidersEnabled(character, enabled and isInRange(character))
 			end
 		end
 	end
+	buildTick()
 end
 
 local function playToggleSound()
@@ -317,39 +328,28 @@ local function playToggleSound()
 	Debris:AddItem(sound, 3)
 end
 
-local function buildPass(targets)
-	if building > 0 then
-		return
-	end
-	building += 1
-	local ok, err = pcall(targets)
-	building -= 1
-	if not ok then
-		warn("[ACCESSORY_COLLISION] build pass failed:", err)
-	end
-end
-
 local function setEnabled(state)
 	enabled = state
 	if enabled then
 		print("[ACCESSORY_COLLISION] enabled")
 		playToggleSound()
-		buildPass(function()
-			forEachTarget(addColliders)
+		forEachOtherCharacter(function(character)
+			setCollidersEnabled(character, isInRange(character))
 		end)
+		buildTick()
 	else
 		print("[ACCESSORY_COLLISION] disabled")
-		forEachOtherCharacter(removeColliders)
+		forEachOtherCharacter(function(character)
+			setCollidersEnabled(character, false)
+		end)
 		forEachOtherCharacter(disableBodyCollision)
 	end
 end
 
 task.spawn(function()
 	while true do
-		task.wait(SWEEP_INTERVAL)
-		if enabled then
-			buildPass(maintain)
-		end
+		task.wait(BUILD_INTERVAL)
+		maintain()
 	end
 end)
 
@@ -360,11 +360,7 @@ local function onDescendantAdded(instance)
 	if instance.CanCollide then
 		suppressPart(instance)
 	end
-	if not enabled or not shouldHaveCollider(instance) then
-		return
-	end
-	local character = instance:FindFirstAncestorOfClass("Model")
-	if character and not isInRange(character) then
+	if not shouldHaveCollider(instance) then
 		return
 	end
 	pcall(addCollider, instance)
@@ -380,11 +376,6 @@ local function onCharacterAdded(character)
 	if humanoid then
 		humanoid.StateChanged:Connect(function()
 			disableBodyCollision(character)
-		end)
-	end
-	if enabled then
-		buildPass(function()
-			addColliders(character)
 		end)
 	end
 end
