@@ -1,0 +1,187 @@
+--[[ LongArm
+Hold T to reach your right arm toward the mouse.
+R15 only. The arm is bent by changing the shoulder and elbow joints, so
+other players can see it only if they receive those joint changes.
+]]
+
+--[[ Settings ]]--
+
+local KEY = Enum.KeyCode.T -- hold to reach
+local MAX_RAY = 500 -- studs checked along the mouse ray
+local FALLBACK_REACH = 25 -- studs along the ray when it hits nothing
+local NOTIFY = true -- show a notice when the script cannot run
+
+--[[ Services ]]--
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local StarterGui = game:GetService("StarterGui")
+local LocalPlayer = Players.LocalPlayer
+
+local holding = false
+local arm = nil -- joint data for the current R15 character
+
+--[[ Helpers ]]--
+
+local function notify(text)
+    if not NOTIFY then
+        return
+    end
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {Title = "LongArm", Text = text, Duration = 3})
+    end)
+end
+
+local function sign(n)
+    return n >= 0 and 1 or -1
+end
+
+-- rotation (no position) whose Y axis points along y
+local function rotationFromY(y)
+    local ref = math.abs(y.X) < 0.9 and Vector3.xAxis or Vector3.zAxis
+    local x = ref:Cross(y).Unit
+    local z = x:Cross(y)
+    return CFrame.fromMatrix(Vector3.zero, x, y, z)
+end
+
+local function perpendicular(dir, v)
+    return v - dir * v:Dot(dir)
+end
+
+-- elbow position for a two bone arm from shoulder to target
+local function solveElbow(shoulder, target, a, b, root)
+    local toTarget = target - shoulder
+    local d = toTarget.Magnitude
+    local dir = toTarget.Unit
+    local x = (d * d + a * a - b * b) / (2 * d)
+    local h = math.sqrt(math.max(a * a - x * x, 0))
+    -- the elbow bends down and back, or to the side when the arm points straight up or down
+    local bend = perpendicular(dir, -root.CFrame.UpVector)
+    if bend.Magnitude < 0.01 then
+        bend = perpendicular(dir, root.CFrame.LookVector)
+    end
+    if bend.Magnitude < 0.01 then
+        bend = perpendicular(dir, root.CFrame.RightVector)
+    end
+    return shoulder + dir * x + bend.Unit * h
+end
+
+local function findMotor(character, name)
+    local motor = character:FindFirstChild(name, true)
+    if motor and motor:IsA("Motor6D") then
+        return motor
+    end
+    return nil
+end
+
+-- put the right arm back to its normal pose
+local function restArm()
+    if arm and arm.shoulder.Parent then
+        arm.shoulder.C0 = arm.restShoulderC0
+        arm.elbow.C0 = arm.restElbowC0
+    end
+end
+
+local function setupCharacter(character)
+    arm = nil
+    local humanoid = character:WaitForChild("Humanoid", 5)
+    if not humanoid or humanoid.RigType ~= Enum.HumanoidRigType.R15 then
+        notify("LongArm only works on R15 characters.")
+        return
+    end
+    local upperTorso = character:WaitForChild("UpperTorso", 5)
+    local shoulder = findMotor(character, "RightShoulder")
+    local elbow = findMotor(character, "RightElbow")
+    local wrist = findMotor(character, "RightWrist")
+    if not (upperTorso and shoulder and elbow and wrist) then
+        return
+    end
+    arm = {
+        character = character,
+        humanoid = humanoid,
+        upperTorso = upperTorso,
+        shoulder = shoulder,
+        elbow = elbow,
+        restShoulderC0 = shoulder.C0,
+        restElbowC0 = elbow.C0,
+        shoulderC1 = shoulder.C1,
+        elbowC1 = elbow.C1,
+        shoulderSign = sign(shoulder.C1.Position.Y),
+        elbowSign = sign(elbow.C1.Position.Y),
+        upperLength = (elbow.C0.Position - shoulder.C1.Position).Magnitude,
+        lowerLength = (wrist.C0.Position - elbow.C1.Position).Magnitude,
+    }
+end
+
+--[[ Arm ]]--
+
+local function updateArm()
+    local root = arm.character:FindFirstChild("HumanoidRootPart")
+    local upperTorso = arm.upperTorso
+    if not root or arm.humanoid.Health <= 0 then
+        return
+    end
+
+    -- where the mouse points in the world
+    local camera = workspace.CurrentCamera
+    local mouse = UserInputService:GetMouseLocation()
+    local ray = camera:ViewportPointToRay(mouse.X, mouse.Y)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {arm.character}
+    local hit = workspace:Raycast(ray.Origin, ray.Direction * MAX_RAY, params)
+    local aim = hit and hit.Position or ray.Origin + ray.Direction * FALLBACK_REACH
+
+    -- the shoulder joint stays on the torso
+    local shoulderPos = (upperTorso.CFrame * arm.restShoulderC0).Position
+    local toAim = aim - shoulderPos
+    if toAim.Magnitude < 0.01 then
+        return
+    end
+
+    -- bent when the target is close, straight when it is far
+    local a, b = arm.upperLength, arm.lowerLength
+    local dist = math.clamp(toAim.Magnitude, math.abs(a - b) + 0.05, (a + b) * 0.98)
+    local target = shoulderPos + toAim.Unit * dist
+    local elbowPos = solveElbow(shoulderPos, target, a, b, root)
+
+    local upperDir = (elbowPos - shoulderPos).Unit
+    local lowerDir = (target - elbowPos).Unit
+    local upperRot = rotationFromY(-arm.shoulderSign * upperDir)
+    local lowerRot = rotationFromY(-arm.elbowSign * lowerDir)
+
+    -- Motor6D: part1 = part0 * C0 * Transform * C1^-1, so solve C0 for the wanted rotations
+    local shoulderTransform = arm.shoulder.Transform
+    local elbowTransform = arm.elbow.Transform
+    arm.shoulder.C0 = CFrame.new(arm.restShoulderC0.Position)
+        * (upperTorso.CFrame.Rotation:Inverse() * upperRot * arm.shoulderC1.Rotation * shoulderTransform.Rotation:Inverse())
+    arm.elbow.C0 = CFrame.new(arm.restElbowC0.Position)
+        * (upperRot:Inverse() * lowerRot * arm.elbowC1.Rotation * elbowTransform.Rotation:Inverse())
+end
+
+--[[ Binds ]]--
+
+RunService.RenderStepped:Connect(function()
+    if holding and arm then
+        updateArm()
+    end
+end)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if input.KeyCode == KEY and not gameProcessed then
+        holding = true
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.KeyCode == KEY then
+        holding = false
+        restArm()
+    end
+end)
+
+LocalPlayer.CharacterAdded:Connect(setupCharacter)
+if LocalPlayer.Character then
+    task.spawn(setupCharacter, LocalPlayer.Character)
+end
