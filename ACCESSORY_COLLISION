@@ -145,41 +145,45 @@ local function boxShape(part)
 	return box
 end
 
--- mesh colliders only on accessories: building one per body part asks the engine for
--- dozens of assets at once, which is what made the script appear dead
-local function createCollisionShape(part)
-	if PRECISE_HATS and isAccessoryPart(part) then
-		if part:IsA("MeshPart") then
-			local okContent, content = pcall(function()
-				return part.MeshContent
-			end)
-			local shape = content and createMeshPart(content)
-			if shape then
-				shape.Size = part.Size
-				shape.CFrame = part.CFrame
-				return shape
-			end
-		else
-			local mesh = part:FindFirstChildWhichIsA("SpecialMesh")
-			if mesh and mesh.MeshId ~= "" then
-				local okContent, content = pcall(function()
-					return Content.fromUri(mesh.MeshId)
-				end)
-				local shape = createMeshPart(okContent and content or mesh.MeshId)
-				if shape then
-					shape.Size = shape.Size * mesh.Scale
-					shape.CFrame = part.CFrame * CFrame.new(mesh.Offset)
-					return shape
-				end
-			end
+-- a precise shape for an accessory, or nil; the caller builds it off the main thread
+local function createPreciseShape(part)
+	if part:IsA("MeshPart") then
+		local okContent, content = pcall(function()
+			return part.MeshContent
+		end)
+		local shape = content and createMeshPart(content)
+		if shape then
+			shape.Size = part.Size
+			shape.CFrame = part.CFrame
 		end
+		return shape
 	end
 
-	return boxShape(part)
+	local mesh = part:FindFirstChildWhichIsA("SpecialMesh")
+	if mesh and mesh.MeshId ~= "" then
+		local okContent, content = pcall(function()
+			return Content.fromUri(mesh.MeshId)
+		end)
+		local shape = createMeshPart(okContent and content or mesh.MeshId)
+		if shape then
+			shape.Size = shape.Size * mesh.Scale
+			shape.CFrame = part.CFrame * CFrame.new(mesh.Offset)
+		end
+		return shape
+	end
+	return nil
 end
 
-local function addCollider(part)
-	local collider = createCollisionShape(part)
+local function finishCollider(part, shape)
+	if not shape then
+		shape = boxShape(part)
+	end
+	if not enabled or not part.Parent or part:FindFirstChild(COLLIDER_NAME) then
+		shape:Destroy()
+		return
+	end
+
+	local collider = shape
 	collider.Name = COLLIDER_NAME
 	collider.Transparency = 1
 	collider.CanCollide = true
@@ -198,6 +202,23 @@ local function addCollider(part)
 	weld.Part0 = part
 	weld.Part1 = collider
 	weld.Parent = collider
+end
+
+-- body parts take a box at once; a hat's precise mesh is built on its own thread so a
+-- slow asset can never hold up the toggle
+local function addCollider(part)
+	if PRECISE_HATS and isAccessoryPart(part) then
+		task.spawn(function()
+			local ok, err = pcall(function()
+				finishCollider(part, createPreciseShape(part))
+			end)
+			if not ok then
+				warn("[ACCESSORY_COLLISION] precise collider failed:", err)
+			end
+		end)
+		return
+	end
+	finishCollider(part, boxShape(part))
 end
 
 local function addColliders(character)
