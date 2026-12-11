@@ -1,15 +1,28 @@
---[[ LongArm
-Hold T to reach your right arm toward the mouse.
-R15 only. The arm is bent by changing the shoulder and elbow joints, so
-other players can see it only if they receive those joint changes.
+--[[ LongArm (R15 only)
+
+Hold a key and your right arm reaches for the point under your mouse.
+
+  T = HAND mode. You must hold a tool. The tool's Handle is moved to the mouse
+      point (its grip weld is switched off while you hold T), so other players
+      should see the tool fly out to where you point. Your own arm stretches to
+      it, but a stretch (Size / joint changes) is only ever seen by you.
+  Y = FULL mode (experimental). The three arm joints are switched off and the
+      upper arm, lower arm and hand are spread along the line to the mouse as
+      loose parts your client owns. If the game lets your client's part
+      positions through, everyone sees a long, gappy arm; you see it stretched.
+
+Everything is client side. No remotes, no server script.
+Re-running the script stops the old copy first.
 ]]
 
 --[[ Settings ]]--
 
-local KEY = Enum.KeyCode.T -- hold to reach
-local MAX_RAY = 500 -- studs checked along the mouse ray
-local FALLBACK_REACH = 25 -- studs along the ray when it hits nothing
-local NOTIFY = true -- show a notice when the script cannot run
+local KEY_HAND = Enum.KeyCode.T -- hold: the tool reaches the mouse
+local KEY_FULL = Enum.KeyCode.Y -- hold: the whole arm reaches the mouse
+local MAX_REACH = 40 -- studs from the shoulder
+local MIN_SCALE = 0.25 -- how short the arm may get when the mouse is close
+local DEBUG = true -- prints what the script finds and does (set false when it works)
+local NOTIFY = true -- on screen notices
 
 --[[ Services ]]--
 
@@ -19,12 +32,25 @@ local UserInputService = game:GetService("UserInputService")
 local StarterGui = game:GetService("StarterGui")
 local LocalPlayer = Players.LocalPlayer
 
-local holding = false
-local arm = nil -- joint data for the current R15 character
+if _G.LongArmStop then
+    pcall(_G.LongArmStop)
+end
+
+local rig = nil -- the current R15 character's arm data
+local mode = nil -- nil, "hand" or "full"
+local connections = {}
+local debugClock = 0
 
 --[[ Helpers ]]--
 
+local function log(...)
+    if DEBUG then
+        print("[LongArm]", ...)
+    end
+end
+
 local function notify(text)
+    log(text)
     if not NOTIFY then
         return
     end
@@ -33,155 +59,301 @@ local function notify(text)
     end)
 end
 
-local function sign(n)
-    return n >= 0 and 1 or -1
-end
-
 -- rotation (no position) whose Y axis points along y
 local function rotationFromY(y)
-    local ref = math.abs(y.X) < 0.9 and Vector3.xAxis or Vector3.zAxis
+    local ref = math.abs(y.Y) < 0.99 and Vector3.yAxis or Vector3.xAxis
     local x = ref:Cross(y).Unit
     local z = x:Cross(y)
     return CFrame.fromMatrix(Vector3.zero, x, y, z)
 end
 
-local function perpendicular(dir, v)
-    return v - dir * v:Dot(dir)
+-- the same CFrame with its position stretched along the part's Y axis
+local function stretched(cf, s)
+    local p = cf.Position
+    return CFrame.new(p.X, p.Y * s, p.Z) * cf.Rotation
 end
 
--- elbow position for a two bone arm from shoulder to target
-local function solveElbow(shoulder, target, a, b, root)
-    local toTarget = target - shoulder
-    local d = toTarget.Magnitude
-    local dir = toTarget.Unit
-    local x = (d * d + a * a - b * b) / (2 * d)
-    local h = math.sqrt(math.max(a * a - x * x, 0))
-    -- the elbow bends down and back, or to the side when the arm points straight up or down
-    local bend = perpendicular(dir, -root.CFrame.UpVector)
-    if bend.Magnitude < 0.01 then
-        bend = perpendicular(dir, root.CFrame.LookVector)
-    end
-    if bend.Magnitude < 0.01 then
-        bend = perpendicular(dir, root.CFrame.RightVector)
-    end
-    return shoulder + dir * x + bend.Unit * h
+-- Motor6D: part1 = part0 * C0 * Transform * C1^-1, so solve C0 for a wanted part1
+local function setJoint(joint, part0CF, wantedPart1CF, c1)
+    joint.C1 = c1
+    joint.C0 = part0CF:Inverse() * wantedPart1CF * c1 * joint.Transform:Inverse()
 end
 
-local function findMotor(character, name)
-    local motor = character:FindFirstChild(name, true)
-    if motor and motor:IsA("Motor6D") then
-        return motor
-    end
-    return nil
+local function zeroVelocity(part)
+    part.AssemblyLinearVelocity = Vector3.zero
+    part.AssemblyAngularVelocity = Vector3.zero
 end
 
--- put the right arm back to its normal pose
-local function restArm()
-    if arm and arm.shoulder.Parent then
-        arm.shoulder.C0 = arm.restShoulderC0
-        arm.elbow.C0 = arm.restElbowC0
-    end
-end
+--[[ Rig ]]--
 
-local function setupCharacter(character)
-    arm = nil
-    local humanoid = character:WaitForChild("Humanoid", 5)
-    if not humanoid or humanoid.RigType ~= Enum.HumanoidRigType.R15 then
+local stopMode -- defined below, used by buildRig
+
+local function buildRig(character)
+    rig = nil
+    local humanoid = character:WaitForChild("Humanoid", 10)
+    if not humanoid then
+        return
+    end
+    if humanoid.RigType ~= Enum.HumanoidRigType.R15 then
         notify("LongArm only works on R15 characters.")
         return
     end
-    local upperTorso = character:WaitForChild("UpperTorso", 5)
-    local shoulder = findMotor(character, "RightShoulder")
-    local elbow = findMotor(character, "RightElbow")
-    local wrist = findMotor(character, "RightWrist")
-    if not (upperTorso and shoulder and elbow and wrist) then
+    local torso = character:WaitForChild("UpperTorso", 10)
+    local upper = character:WaitForChild("RightUpperArm", 10)
+    local lower = character:WaitForChild("RightLowerArm", 10)
+    local hand = character:WaitForChild("RightHand", 10)
+    local shoulder = upper and upper:WaitForChild("RightShoulder", 10)
+    local elbow = lower and lower:WaitForChild("RightElbow", 10)
+    local wrist = hand and hand:WaitForChild("RightWrist", 10)
+    if not (torso and upper and lower and hand and shoulder and elbow and wrist) then
+        notify("LongArm could not find the right arm parts.")
         return
     end
-    arm = {
+    rig = {
         character = character,
         humanoid = humanoid,
-        upperTorso = upperTorso,
+        torso = torso,
+        upper = upper,
+        lower = lower,
+        hand = hand,
         shoulder = shoulder,
         elbow = elbow,
-        restShoulderC0 = shoulder.C0,
-        restElbowC0 = elbow.C0,
-        shoulderC1 = shoulder.C1,
-        elbowC1 = elbow.C1,
-        shoulderSign = sign(shoulder.C1.Position.Y),
-        elbowSign = sign(elbow.C1.Position.Y),
-        upperLength = (elbow.C0.Position - shoulder.C1.Position).Magnitude,
-        lowerLength = (wrist.C0.Position - elbow.C1.Position).Magnitude,
+        wrist = wrist,
+        rest = {
+            shoulderC0 = shoulder.C0, shoulderC1 = shoulder.C1,
+            elbowC0 = elbow.C0, elbowC1 = elbow.C1,
+            wristC0 = wrist.C0, wristC1 = wrist.C1,
+            upperSize = upper.Size, lowerSize = lower.Size,
+        },
+        -- anchor to anchor lengths of the arm at rest
+        len1 = (elbow.C0.Position - shoulder.C1.Position).Magnitude,
+        len2 = (wrist.C0.Position - elbow.C1.Position).Magnitude,
+        len3 = wrist.C1.Position.Magnitude,
     }
+    log("R15 arm found. Lengths", rig.len1, rig.len2, rig.len3)
+    log("Hold " .. KEY_HAND.Name .. " (tool reach) or " .. KEY_FULL.Name .. " (full arm).")
+    humanoid.Died:Connect(function()
+        if rig and rig.humanoid == humanoid then
+            stopMode()
+        end
+    end)
 end
 
---[[ Arm ]]--
+local function shoulderPosition()
+    return (rig.torso.CFrame * rig.rest.shoulderC0).Position
+end
 
-local function updateArm()
-    local root = arm.character:FindFirstChild("HumanoidRootPart")
-    local upperTorso = arm.upperTorso
-    if not root or arm.humanoid.Health <= 0 then
-        return
-    end
-
-    -- where the mouse points in the world
+-- direction and distance from the shoulder to whatever the mouse points at
+local function getAim(origin)
     local camera = workspace.CurrentCamera
     local mouse = UserInputService:GetMouseLocation()
     local ray = camera:ViewportPointToRay(mouse.X, mouse.Y)
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = {arm.character}
-    local hit = workspace:Raycast(ray.Origin, ray.Direction * MAX_RAY, params)
-    local aim = hit and hit.Position or ray.Origin + ray.Direction * FALLBACK_REACH
+    params.FilterDescendantsInstances = {rig.character}
+    local hit = workspace:Raycast(ray.Origin, ray.Direction * 1000, params)
+    local point = hit and hit.Position or (ray.Origin + ray.Direction * MAX_REACH)
+    local offset = point - origin
+    local dist = offset.Magnitude
+    if dist < 0.1 then
+        return nil, nil
+    end
+    return offset / dist, dist
+end
 
-    -- the shoulder joint stays on the torso
-    local shoulderPos = (upperTorso.CFrame * arm.restShoulderC0).Position
-    local toAim = aim - shoulderPos
-    if toAim.Magnitude < 0.01 then
+-- how long the whole arm is and how much the upper and lower arm are stretched
+local function layout(dist)
+    local total = rig.len1 + rig.len2
+    local reach = math.clamp(dist, rig.len3 + total * MIN_SCALE, math.max(MAX_REACH, rig.len3 + total))
+    local scale = (reach - rig.len3) / total
+    return reach, scale
+end
+
+--[[ Modes ]]--
+
+local function applyHand(dir, dist, origin)
+    local r = rig
+    local reach, s = layout(dist)
+    -- the arm points along -Y, so the arm's Y axis is the opposite of the way it reaches
+    local R = rotationFromY(-dir)
+
+    local c1s = stretched(r.rest.shoulderC1, s)
+    local c0e = stretched(r.rest.elbowC0, s)
+    local c1e = stretched(r.rest.elbowC1, s)
+    local c0w = stretched(r.rest.wristC0, s)
+    local c1w = r.rest.wristC1
+
+    local upperCF = CFrame.new(origin) * R * c1s:Inverse()
+    local lowerCF = upperCF * c0e * c1e:Inverse()
+    local handCF = lowerCF * c0w * c1w:Inverse()
+
+    r.upper.Size = r.rest.upperSize * Vector3.new(1, s, 1)
+    r.lower.Size = r.rest.lowerSize * Vector3.new(1, s, 1)
+    setJoint(r.shoulder, r.torso.CFrame, upperCF, c1s)
+    setJoint(r.elbow, upperCF, lowerCF, c1e)
+    setJoint(r.wrist, lowerCF, handCF, c1w)
+
+    -- the tool flies out to where you point
+    r.handle.CFrame = CFrame.new(origin + dir * reach) * R
+    zeroVelocity(r.handle)
+end
+
+local function applyFull(dir, dist, origin)
+    local r = rig
+    local reach, s = layout(dist)
+    local R = rotationFromY(-dir)
+
+    r.upper.Size = r.rest.upperSize * Vector3.new(1, s, 1)
+    r.lower.Size = r.rest.lowerSize * Vector3.new(1, s, 1)
+    r.upper.CFrame = CFrame.new(origin + dir * (s * r.len1 / 2)) * R
+    r.lower.CFrame = CFrame.new(origin + dir * (s * r.len1 + s * r.len2 / 2)) * R
+    r.hand.CFrame = CFrame.new(origin + dir * reach) * R
+    zeroVelocity(r.upper)
+    zeroVelocity(r.lower)
+    zeroVelocity(r.hand)
+end
+
+function stopMode()
+    if not mode or not rig then
+        mode = nil
         return
     end
+    local r = rig
+    local was = mode
+    mode = nil
+    pcall(function()
+        r.shoulder.C0, r.shoulder.C1 = r.rest.shoulderC0, r.rest.shoulderC1
+        r.elbow.C0, r.elbow.C1 = r.rest.elbowC0, r.rest.elbowC1
+        r.wrist.C0, r.wrist.C1 = r.rest.wristC0, r.rest.wristC1
+        r.shoulder.Enabled = true
+        r.elbow.Enabled = true
+        r.wrist.Enabled = true
+        r.upper.Size = r.rest.upperSize
+        r.lower.Size = r.rest.lowerSize
+        if was == "hand" and r.grip then
+            r.grip.Enabled = true
+            if r.handle then
+                r.handle.CanCollide = r.handleCanCollide
+            end
+        end
+        r.grip, r.handle = nil, nil
+    end)
+    log("stopped", was)
+end
 
-    -- bent when the target is close, straight when it is far
-    local a, b = arm.upperLength, arm.lowerLength
-    local dist = math.clamp(toAim.Magnitude, math.abs(a - b) + 0.05, (a + b) * 0.98)
-    local target = shoulderPos + toAim.Unit * dist
-    local elbowPos = solveElbow(shoulderPos, target, a, b, root)
+local function startMode(newMode)
+    if mode then
+        return
+    end
+    if not rig or not rig.character.Parent or rig.humanoid.Health <= 0 then
+        log("no R15 arm ready, so nothing to do")
+        return
+    end
+    local r = rig
+    if newMode == "hand" then
+        local tool = r.character:FindFirstChildOfClass("Tool")
+        local handle = tool and tool:FindFirstChild("Handle")
+        if not (handle and handle:IsA("BasePart")) then
+            notify("Hold a tool with a Handle first.")
+            return
+        end
+        local grip = nil
+        for _, child in ipairs(r.hand:GetChildren()) do
+            if child:IsA("JointInstance") and child.Part1 == handle then
+                grip = child
+            end
+        end
+        if not grip then
+            notify("Could not find the tool's grip weld.")
+            return
+        end
+        r.handle = handle
+        r.grip = grip
+        r.handleCanCollide = handle.CanCollide
+        handle.CanCollide = false
+        grip.Enabled = false
+    else
+        r.shoulder.Enabled = false
+        r.elbow.Enabled = false
+        r.wrist.Enabled = false
+    end
+    mode = newMode
+    log("started", newMode)
+end
 
-    local upperDir = (elbowPos - shoulderPos).Unit
-    local lowerDir = (target - elbowPos).Unit
-    local upperRot = rotationFromY(-arm.shoulderSign * upperDir)
-    local lowerRot = rotationFromY(-arm.elbowSign * lowerDir)
-
-    -- Motor6D: part1 = part0 * C0 * Transform * C1^-1, so solve C0 for the wanted rotations
-    local shoulderTransform = arm.shoulder.Transform
-    local elbowTransform = arm.elbow.Transform
-    arm.shoulder.C0 = CFrame.new(arm.restShoulderC0.Position)
-        * (upperTorso.CFrame.Rotation:Inverse() * upperRot * arm.shoulderC1.Rotation * shoulderTransform.Rotation:Inverse())
-    arm.elbow.C0 = CFrame.new(arm.restElbowC0.Position)
-        * (upperRot:Inverse() * lowerRot * arm.elbowC1.Rotation * elbowTransform.Rotation:Inverse())
+local function update()
+    if not mode or not rig then
+        return
+    end
+    local r = rig
+    if r.humanoid.Health <= 0 or not r.character.Parent then
+        stopMode()
+        return
+    end
+    local origin = shoulderPosition()
+    local dir, dist = getAim(origin)
+    if not dir then
+        return
+    end
+    if mode == "hand" then
+        applyHand(dir, dist, origin)
+    else
+        applyFull(dir, dist, origin)
+    end
+    if DEBUG and os.clock() - debugClock > 1 then
+        debugClock = os.clock()
+        log(mode, "distance", math.floor(dist * 10) / 10, "shoulder C0", r.shoulder.C0.Position)
+    end
 end
 
 --[[ Binds ]]--
 
-RunService.RenderStepped:Connect(function()
-    if holding and arm then
-        updateArm()
-    end
-end)
-
-UserInputService.InputBegan:Connect(function(input, gameProcessed)
-    if input.KeyCode == KEY and not gameProcessed then
-        holding = true
-    end
-end)
-
-UserInputService.InputEnded:Connect(function(input)
-    if input.KeyCode == KEY then
-        holding = false
-        restArm()
-    end
-end)
-
-LocalPlayer.CharacterAdded:Connect(setupCharacter)
-if LocalPlayer.Character then
-    task.spawn(setupCharacter, LocalPlayer.Character)
+local function connect(signal, fn)
+    local connection = signal:Connect(fn)
+    table.insert(connections, connection)
+    return connection
 end
+
+pcall(function()
+    RunService:UnbindFromRenderStep("LongArm")
+end)
+RunService:BindToRenderStep("LongArm", Enum.RenderPriority.Last.Value, update)
+connect(RunService.Stepped, update)
+
+connect(UserInputService.InputBegan, function(input)
+    if UserInputService:GetFocusedTextBox() then
+        return
+    end
+    if input.KeyCode == KEY_HAND then
+        startMode("hand")
+    elseif input.KeyCode == KEY_FULL then
+        startMode("full")
+    end
+end)
+
+connect(UserInputService.InputEnded, function(input)
+    if (input.KeyCode == KEY_HAND and mode == "hand") or (input.KeyCode == KEY_FULL and mode == "full") then
+        stopMode()
+    end
+end)
+
+connect(LocalPlayer.CharacterAdded, function(character)
+    mode = nil
+    task.spawn(buildRig, character)
+end)
+if LocalPlayer.Character then
+    task.spawn(buildRig, LocalPlayer.Character)
+end
+
+_G.LongArmStop = function()
+    stopMode()
+    pcall(function()
+        RunService:UnbindFromRenderStep("LongArm")
+    end)
+    for _, connection in ipairs(connections) do
+        connection:Disconnect()
+    end
+    _G.LongArmStop = nil
+end
+
+notify("LongArm loaded. Hold T (tool) or Y (full arm).")
