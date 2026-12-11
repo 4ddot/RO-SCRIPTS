@@ -20,6 +20,8 @@ local ENABLE_SOUND_ID = "rbxassetid://452267918"
 local INCLUDE_BODY_PARTS = true
 -- Collider accuracy; Default is cheaper, Precise can still fill small cavities.
 local COLLISION_FIDELITY = Enum.CollisionFidelity.PreciseConvexDecomposition
+-- true: mesh-accurate colliders on accessories; false: boxes everywhere (cheapest).
+local PRECISE_HATS = true
 -- Studs: players further from you than this keep no collider.
 local MAX_DISTANCE = 150
 -- Seconds between upkeep passes while the colliders are enabled.
@@ -30,6 +32,8 @@ local BUILD_BATCH = 40
 local enabled = false
 local building = 0
 local lastToggle = 0
+
+print("[ACCESSORY_COLLISION] loaded - press " .. TOGGLE_KEY.Name .. " to toggle")
 
 local function isAccessoryPart(part)
 	if not part:IsA("BasePart") then
@@ -103,49 +107,75 @@ local function shouldHaveCollider(part)
 	return true
 end
 
+local shapeCache = {}
+
 local function createMeshPart(content)
+	local key = tostring(content)
+	local template = shapeCache[key]
+	if template then
+		local okClone, clone = pcall(function()
+			return template:Clone()
+		end)
+		if okClone and clone then
+			return clone
+		end
+	end
+
 	for _, fidelity in ipairs({ COLLISION_FIDELITY, Enum.CollisionFidelity.Default }) do
 		local ok, meshPart = pcall(AssetService.CreateMeshPartAsync, AssetService, content, {
 			CollisionFidelity = fidelity,
 		})
 		if ok and meshPart then
+			local okTemplate, stored = pcall(function()
+				return meshPart:Clone()
+			end)
+			if okTemplate and stored then
+				shapeCache[key] = stored
+			end
 			return meshPart
 		end
 	end
 	return nil
 end
 
--- a clone keeps the handle's Box collider, so build a new mesh at the wanted fidelity
-local function createCollisionShape(part)
-	if part:IsA("MeshPart") then
-		local okContent, content = pcall(function()
-			return part.MeshContent
-		end)
-		local shape = createMeshPart(okContent and content or part.MeshId)
-		if shape then
-			shape.Size = part.Size
-			shape.CFrame = part.CFrame
-			return shape
-		end
-	end
-
-	local mesh = part:FindFirstChildWhichIsA("SpecialMesh")
-	if mesh and mesh.MeshId ~= "" then
-		local okContent, content = pcall(function()
-			return Content.fromUri(mesh.MeshId)
-		end)
-		local shape = createMeshPart(okContent and content or mesh.MeshId)
-		if shape then
-			shape.Size = shape.Size * mesh.Scale
-			shape.CFrame = part.CFrame * CFrame.new(mesh.Offset)
-			return shape
-		end
-	end
-
+local function boxShape(part)
 	local box = Instance.new("Part")
 	box.Size = part.Size
 	box.CFrame = part.CFrame
 	return box
+end
+
+-- mesh colliders only on accessories: building one per body part asks the engine for
+-- dozens of assets at once, which is what made the script appear dead
+local function createCollisionShape(part)
+	if PRECISE_HATS and isAccessoryPart(part) then
+		if part:IsA("MeshPart") then
+			local okContent, content = pcall(function()
+				return part.MeshContent
+			end)
+			local shape = content and createMeshPart(content)
+			if shape then
+				shape.Size = part.Size
+				shape.CFrame = part.CFrame
+				return shape
+			end
+		else
+			local mesh = part:FindFirstChildWhichIsA("SpecialMesh")
+			if mesh and mesh.MeshId ~= "" then
+				local okContent, content = pcall(function()
+					return Content.fromUri(mesh.MeshId)
+				end)
+				local shape = createMeshPart(okContent and content or mesh.MeshId)
+				if shape then
+					shape.Size = shape.Size * mesh.Scale
+					shape.CFrame = part.CFrame * CFrame.new(mesh.Offset)
+					return shape
+				end
+			end
+		end
+	end
+
+	return boxShape(part)
 end
 
 local function addCollider(part)
@@ -349,7 +379,7 @@ local function watchPlayer(player)
 end
 
 for _, player in ipairs(Players:GetPlayers()) do
-	watchPlayer(player)
+	pcall(watchPlayer, player)
 end
 Players.PlayerAdded:Connect(watchPlayer)
 
@@ -372,5 +402,3 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
 
 	setEnabled(not enabled)
 end)
-
-print("[ACCESSORY_COLLISION] loaded - press " .. TOGGLE_KEY.Name .. " to toggle")
