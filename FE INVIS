@@ -13,154 +13,244 @@ Written by: BitingTheDust ; https://v3rmillion.net/member.php?action=profile&uid
 Tweaked by: d.alt   :)
 ]]
 --Settings:
-local ScriptStarted = false
 local Keybind = "F" --Set to whatever you want, has to be the name of a KeyCode Enum.
 local Transparency = true --Will make you slightly transparent when you are invisible. No reason to disable.
 local NoClip = false --Will make your fake character no clip.
+local PlatformY = -485 --Height of the parking platform. Keep it above FallenPartsDestroyHeight (-500).
+local PlatformSize = Vector3.new(25, 1, 25) --Size of the parking platform.
+local RootOffset = 5 --Studs above the platform the parked character stands.
+local ReturnWait = 30 --Seconds to wait for your real character to load back in before giving up.
 
-local Player = game:GetService("Players").LocalPlayer
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local StarterGui = game:GetService("StarterGui")
+
+local Player = Players.LocalPlayer
 local RealCharacter = Player.Character or Player.CharacterAdded:Wait()
-
+local FakeCharacter = nil
+local PseudoAnchor = nil
 local IsInvisible = false
+local Busy = false
+local StoredCF = nil
 
-RealCharacter.Archivable = true
-local FakeCharacter = RealCharacter:Clone()
-local Part
-Part = Instance.new("Part", workspace)
-Part.Anchored = true
-Part.Size = Vector3.new(25, 1, 25)
-Part.CFrame = CFrame.new(0, -485, 0) --Set this to whatever you want, just far away from the map.
-Part.CanCollide = true
-FakeCharacter.Parent = workspace
-FakeCharacter.HumanoidRootPart.CFrame = Part.CFrame * CFrame.new(0, 5, 0)
+local Platform = Instance.new("Part")
+Platform.Name = "InvisPlatform"
+Platform.Anchored = true
+Platform.CanCollide = true
+Platform.Size = PlatformSize
+Platform.CFrame = CFrame.new(0, PlatformY, 0)
+Platform.Parent = workspace
+local ParkCFrame = Platform.CFrame * CFrame.new(0, RootOffset, 0)
 
-for i, v in pairs(RealCharacter:GetChildren()) do
-  if v:IsA("LocalScript") then
-      local clone = v:Clone()
-      clone.Disabled = true
-      clone.Parent = FakeCharacter
-  end
-end
-if Transparency then
-  for i, v in pairs(FakeCharacter:GetDescendants()) do
-      if v:IsA("BasePart") then
-          v.Transparency = 0.7
-      end
-  end
-end
-local CanInvis = true
-function RealCharacterDied()
-  CanInvis = false
-  RealCharacter:Destroy()
-  RealCharacter = Player.Character
-  CanInvis = true
-  isinvisible = false
-  FakeCharacter:Destroy()
-  workspace.CurrentCamera.CameraSubject = RealCharacter.Humanoid
-
-  RealCharacter.Archivable = true
-  FakeCharacter = RealCharacter:Clone()
-  Part:Destroy()
-  Part = Instance.new("Part", workspace)
-  Part.Anchored = true
-  Part.Size = Vector3.new(200, 1, 200)
-  Part.CFrame = CFrame.new(9999, 9999, 9999) --Set this to whatever you want, just far away from the map.
-  Part.CanCollide = true
-  FakeCharacter.Parent = workspace
-  FakeCharacter.HumanoidRootPart.CFrame = Part.CFrame * CFrame.new(0, 5, 0)
-
-  for i, v in pairs(RealCharacter:GetChildren()) do
-      if v:IsA("LocalScript") then
-          local clone = v:Clone()
-          clone.Disabled = true
-          clone.Parent = FakeCharacter
-      end
-  end
-  if Transparency then
-      for i, v in pairs(FakeCharacter:GetDescendants()) do
-          if v:IsA("BasePart") then
-              v.Transparency = 0.7
-          end
-      end
-  end
- RealCharacter.Humanoid.Died:Connect(function()
- RealCharacter:Destroy()
- FakeCharacter:Destroy()
- end)
- Player.CharacterAppearanceLoaded:Connect(RealCharacterDied)
-end
-RealCharacter.Humanoid.Died:Connect(function()
- RealCharacter:Destroy()
- FakeCharacter:Destroy()
- end)
-Player.CharacterAppearanceLoaded:Connect(RealCharacterDied)
-local PseudoAnchor
-game:GetService "RunService".RenderStepped:Connect(
-  function()
-      if PseudoAnchor ~= nil then
-          PseudoAnchor.CFrame = Part.CFrame * CFrame.new(0, 5, 0)
-      end
-       if NoClip then
-      FakeCharacter.Humanoid:ChangeState(11)
-       end
-  end
-)
-
-PseudoAnchor = FakeCharacter.HumanoidRootPart
-local function Invisible()
-  if IsInvisible == false then
-      local StoredCF = RealCharacter.HumanoidRootPart.CFrame
-      RealCharacter.HumanoidRootPart.CFrame = FakeCharacter.HumanoidRootPart.CFrame
-      FakeCharacter.HumanoidRootPart.CFrame = StoredCF
-      RealCharacter.Humanoid:UnequipTools()
-      Player.Character = FakeCharacter
-      workspace.CurrentCamera.CameraSubject = FakeCharacter.Humanoid
-      PseudoAnchor = RealCharacter.HumanoidRootPart
-      for i, v in pairs(FakeCharacter:GetChildren()) do
-          if v:IsA("LocalScript") then
-              v.Disabled = false
-          end
-      end
-
-      IsInvisible = true
-  else
-      local StoredCF = FakeCharacter.HumanoidRootPart.CFrame
-      FakeCharacter.HumanoidRootPart.CFrame = RealCharacter.HumanoidRootPart.CFrame
-     
-      RealCharacter.HumanoidRootPart.CFrame = StoredCF
-     
-      FakeCharacter.Humanoid:UnequipTools()
-      Player.Character = RealCharacter
-      workspace.CurrentCamera.CameraSubject = RealCharacter.Humanoid
-      PseudoAnchor = FakeCharacter.HumanoidRootPart
-      for i, v in pairs(FakeCharacter:GetChildren()) do
-          if v:IsA("LocalScript") then
-              v.Disabled = true
-          end
-      end
-      IsInvisible = false
-  end
+local function notify(text)
+	pcall(function()
+		StarterGui:SetCore("SendNotification", {Title = "Invisible Toggle", Text = text, Duration = 3})
+	end)
 end
 
-game:GetService("UserInputService").InputBegan:Connect(
-  function(key, gamep)
-      if gamep then
-          return
-      end
-      if key.KeyCode.Name:lower() == Keybind:lower() and CanInvis and RealCharacter and FakeCharacter then
-          if RealCharacter:FindFirstChild("HumanoidRootPart") and FakeCharacter:FindFirstChild("HumanoidRootPart") then
-              Invisible()
-          end
-      end
-  end
-)
-local Part
-Part = Instance.new("Part", workspace)
-Part.Anchored = true
-Part.Size = Vector3.new(50, 1, 50)
-Part.CFrame = CFrame.new(0, -500, 0)
-Part.CanCollide = true
-local Sound = Instance.new("Sound",game:GetService("SoundService"))
+local function destroyStaleClones()
+	for _, child in ipairs(workspace:GetChildren()) do
+		if child:IsA("Model") and string.find(child.Name, "InvisibilityClone") then
+			child:Destroy()
+		end
+	end
+end
+
+local function makeFake(character)
+	destroyStaleClones()
+	character.Archivable = true
+	local ok, fake = pcall(function()
+		return character:Clone()
+	end)
+	if not ok or not fake then
+		return nil
+	end
+	fake.Name = "InvisibilityClone"
+	for _, child in ipairs(character:GetChildren()) do
+		if child:IsA("LocalScript") then
+			local copy = child:Clone()
+			copy.Disabled = true
+			copy.Parent = fake
+		end
+	end
+	if Transparency then
+		for _, descendant in ipairs(fake:GetDescendants()) do
+			if descendant:IsA("BasePart") then
+				descendant.Transparency = 0.7
+			end
+		end
+	end
+	fake.Parent = workspace
+	local root = fake:FindFirstChild("HumanoidRootPart")
+	if root then
+		root.CFrame = ParkCFrame
+	end
+	return fake
+end
+
+local function setCloneScripts(enabled)
+	if not (FakeCharacter and FakeCharacter.Parent) then
+		return
+	end
+	for _, child in ipairs(FakeCharacter:GetChildren()) do
+		if child:IsA("LocalScript") then
+			child.Disabled = not enabled
+		end
+	end
+end
+
+-- your real character streams out when you are far from it, so wait for it to stream back in
+local function waitForRealBody()
+	local notified = false
+	local deadline = os.clock() + ReturnWait
+	while os.clock() < deadline do
+		local root = RealCharacter and RealCharacter.Parent and RealCharacter:FindFirstChild("HumanoidRootPart")
+		local humanoid = RealCharacter and RealCharacter:FindFirstChildOfClass("Humanoid")
+		if root and humanoid then
+			return root, humanoid
+		end
+		if not notified then
+			notified = true
+			notify("Waiting for your character to load...")
+		end
+		task.wait(0.1)
+	end
+	return nil, nil
+end
+
+local function goInvisible()
+	local realRoot, realHumanoid = waitForRealBody()
+	if not realRoot then
+		notify("Your character did not load in time.")
+		return
+	end
+	if not (FakeCharacter and FakeCharacter.Parent) then
+		FakeCharacter = makeFake(RealCharacter)
+	end
+	local fakeRoot = FakeCharacter and FakeCharacter:FindFirstChild("HumanoidRootPart")
+	local fakeHumanoid = FakeCharacter and FakeCharacter:FindFirstChildOfClass("Humanoid")
+	if not (fakeRoot and fakeHumanoid) then
+		notify("Could not make the invisible copy.")
+		return
+	end
+
+	local camera = workspace.CurrentCamera
+	StoredCF = realRoot.CFrame
+	realRoot.CFrame = fakeRoot.CFrame
+	fakeRoot.CFrame = StoredCF
+	realHumanoid:UnequipTools()
+	Player.Character = FakeCharacter
+	if camera then
+		camera.CameraSubject = fakeHumanoid
+	end
+	PseudoAnchor = realRoot
+	setCloneScripts(true)
+	IsInvisible = true
+end
+
+local function goVisible()
+	local realRoot, realHumanoid = waitForRealBody()
+	if not realRoot then
+		notify("Your character did not load in time.")
+		return
+	end
+
+	local camera = workspace.CurrentCamera
+	local fakeRoot = FakeCharacter and FakeCharacter:FindFirstChild("HumanoidRootPart")
+	local fakeHumanoid = FakeCharacter and FakeCharacter:FindFirstChildOfClass("Humanoid")
+	if fakeRoot and fakeHumanoid then
+		local storedCF = fakeRoot.CFrame
+		fakeRoot.CFrame = realRoot.CFrame
+		realRoot.CFrame = storedCF
+		fakeHumanoid:UnequipTools()
+	elseif StoredCF then
+		realRoot.CFrame = StoredCF
+	end
+	Player.Character = RealCharacter
+	if camera then
+		camera.CameraSubject = realHumanoid
+	end
+	setCloneScripts(false)
+	PseudoAnchor = fakeRoot
+	IsInvisible = false
+end
+
+RunService.RenderStepped:Connect(function()
+	if not Platform.Parent then
+		Platform.Parent = workspace
+	end
+	if PseudoAnchor and PseudoAnchor.Parent then
+		PseudoAnchor.CFrame = ParkCFrame
+	end
+	if NoClip and FakeCharacter and FakeCharacter.Parent then
+		local humanoid = FakeCharacter:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			humanoid:ChangeState(11)
+		end
+	end
+end)
+
+local function onCharacterAdded(character)
+	if character == FakeCharacter then
+		return
+	end
+	IsInvisible = false
+	Busy = false
+	PseudoAnchor = nil
+	StoredCF = nil
+	if FakeCharacter then
+		FakeCharacter:Destroy()
+		FakeCharacter = nil
+	end
+	RealCharacter = character
+	local humanoid = character:WaitForChild("Humanoid", 5)
+	local root = character:WaitForChild("HumanoidRootPart", 5)
+	if not (humanoid and root) then
+		return
+	end
+	FakeCharacter = makeFake(character)
+	if FakeCharacter then
+		PseudoAnchor = FakeCharacter:FindFirstChild("HumanoidRootPart")
+	end
+	local camera = workspace.CurrentCamera
+	if camera then
+		camera.CameraSubject = humanoid
+	end
+end
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed or UserInputService:GetFocusedTextBox() then
+		return
+	end
+	if input.KeyCode.Name:lower() ~= Keybind:lower() then
+		return
+	end
+	if Busy then
+		return
+	end
+	Busy = true
+	local ok, err = pcall(function()
+		if IsInvisible then
+			goVisible()
+		else
+			goInvisible()
+		end
+	end)
+	Busy = false
+	if not ok then
+		warn("[FE INVIS]", err)
+	end
+end)
+
+Player.CharacterAdded:Connect(onCharacterAdded)
+
+FakeCharacter = makeFake(RealCharacter)
+if FakeCharacter then
+	PseudoAnchor = FakeCharacter:FindFirstChild("HumanoidRootPart")
+end
+
+local Sound = Instance.new("Sound", game:GetService("SoundService"))
 Sound.SoundId = "rbxassetid://232127604"
 Sound:Play()
-game:GetService("StarterGui"):SetCore("SendNotification",{["Title"] = "Invisible Toggle Loaded",["Text"] = "Press "..Keybind.." to become change visibility.",["Duration"] = 20,["Button1"] = "Okay."})
+StarterGui:SetCore("SendNotification", {["Title"] = "Invisible Toggle Loaded", ["Text"] = "Press " .. Keybind .. " to change visibility.", ["Duration"] = 20, ["Button1"] = "Okay."})
