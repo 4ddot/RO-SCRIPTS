@@ -1,18 +1,17 @@
 --[[ LongArm (R15 only)
 
-Hold a key and your right arm reaches for the point under your mouse.
+Hold a key and your right arm reaches toward the point under your mouse.
 
-  T = HAND mode. You must hold a tool. The tool's Handle is moved to the mouse
-      point (its grip weld is switched off while you hold T), so other players
-      should see the tool fly out to where you point. Your own arm stretches to
-      it, but a stretch (Size / joint changes) is only ever seen by you.
-  Y = FULL mode (experimental). The three arm joints are switched off and the
-      upper arm, lower arm and hand are spread along the line to the mouse as
-      loose parts your client owns. If the game lets your client's part
-      positions through, everyone sees a long, gappy arm; you see it stretched.
+  T = HAND mode. Hold a tool. Its grip is detached locally and the Handle is
+      moved toward the aim point. The arm is stretched locally with its joints.
+  Y = FULL mode. The shoulder, elbow and wrist are detached locally, then the
+      three arm parts are moved independently. This prevents the arm motion
+      from pulling the torso; it is an experimental local visual effect.
 
-Everything is client side. No remotes, no server script.
-Re-running the script stops the old copy first.
+This is a client-only script. Local edits to joints and part CFrames are not
+reliably replicated to other players; network ownership may allow some physics
+updates through, but this script cannot guarantee that. No remotes or server
+script are used. Re-running the script stops the old copy first.
 ]]
 
 --[[ Settings ]]--
@@ -84,6 +83,53 @@ local function zeroVelocity(part)
     part.AssemblyAngularVelocity = Vector3.zero
 end
 
+local function detachJoint(name, joint)
+    local oldParent = joint.Parent
+    if oldParent then
+        joint.Parent = nil
+    end
+    local detached = joint.Parent == nil
+    log(name, detached and "detached locally" or "detach failed", oldParent and oldParent:GetFullName())
+    return detached
+end
+
+local function restoreJoint(name, joint, parent, character)
+    if not joint or not parent then
+        log(name, "could not restore: missing joint or parent")
+        return false
+    end
+    if joint.Parent == parent then
+        log(name, "already restored")
+        return true
+    end
+    if not (parent == character or parent:IsDescendantOf(character)) then
+        log(name, "could not restore: original parent is no longer in character")
+        return false
+    end
+    if not (joint.Part0 and joint.Part1
+        and joint.Part0:IsDescendantOf(character)
+        and joint.Part1:IsDescendantOf(character)) then
+        log(name, "could not restore: Part0 or Part1 is no longer in character")
+        return false
+    end
+    joint.Parent = parent
+    local restored = joint.Parent == parent
+    log(name, restored and "restored" or "restore failed", parent:GetFullName())
+    return restored
+end
+
+local function part1FromJoint(part0CF, joint, c0, c1)
+    local transform = joint:IsA("Motor6D") and joint.Transform or CFrame.identity
+    return part0CF * c0 * transform * c1:Inverse()
+end
+
+local function restArmCFrames(r)
+    local upperCF = part1FromJoint(r.torso.CFrame, r.shoulder, r.rest.shoulderC0, r.rest.shoulderC1)
+    local lowerCF = part1FromJoint(upperCF, r.elbow, r.rest.elbowC0, r.rest.elbowC1)
+    local handCF = part1FromJoint(lowerCF, r.wrist, r.rest.wristC0, r.rest.wristC1)
+    return upperCF, lowerCF, handCF
+end
+
 --[[ Rig ]]--
 
 local stopMode -- defined below, used by buildRig
@@ -124,6 +170,14 @@ local function buildRig(character)
             elbowC0 = elbow.C0, elbowC1 = elbow.C1,
             wristC0 = wrist.C0, wristC1 = wrist.C1,
             upperSize = upper.Size, lowerSize = lower.Size,
+            upperCanCollide = upper.CanCollide,
+            lowerCanCollide = lower.CanCollide,
+            handCanCollide = hand.CanCollide,
+        },
+        parents = {
+            shoulder = shoulder.Parent,
+            elbow = elbow.Parent,
+            wrist = wrist.Parent,
         },
         -- anchor to anchor lengths of the arm at rest
         len1 = (elbow.C0.Position - shoulder.C1.Position).Magnitude,
@@ -225,18 +279,39 @@ function stopMode()
         r.shoulder.C0, r.shoulder.C1 = r.rest.shoulderC0, r.rest.shoulderC1
         r.elbow.C0, r.elbow.C1 = r.rest.elbowC0, r.rest.elbowC1
         r.wrist.C0, r.wrist.C1 = r.rest.wristC0, r.rest.wristC1
-        r.shoulder.Enabled = true
-        r.elbow.Enabled = true
-        r.wrist.Enabled = true
         r.upper.Size = r.rest.upperSize
         r.lower.Size = r.rest.lowerSize
-        if was == "hand" and r.grip then
-            r.grip.Enabled = true
-            if r.handle then
-                r.handle.CanCollide = r.handleCanCollide
+
+        if was == "full" then
+            -- Put the loose parts back at their joint targets before reconnecting,
+            -- so the joints do not yank the torso when they are reparented.
+            local upperCF, lowerCF, handCF = restArmCFrames(r)
+            r.upper.CFrame, r.lower.CFrame, r.hand.CFrame = upperCF, lowerCF, handCF
+            zeroVelocity(r.upper)
+            zeroVelocity(r.lower)
+            zeroVelocity(r.hand)
+            local shoulderRestored = restoreJoint("RightShoulder", r.shoulder, r.parents.shoulder, r.character)
+            local elbowRestored = restoreJoint("RightElbow", r.elbow, r.parents.elbow, r.character)
+            local wristRestored = restoreJoint("RightWrist", r.wrist, r.parents.wrist, r.character)
+            if shoulderRestored and elbowRestored and wristRestored then
+                r.upper.CanCollide = r.rest.upperCanCollide
+                r.lower.CanCollide = r.rest.lowerCanCollide
+                r.hand.CanCollide = r.rest.handCanCollide
+            else
+                log("arm joints not all restored; leaving collisions off")
             end
+        elseif was == "hand" and r.grip then
+            if r.handle then
+                local _, _, handCF = restArmCFrames(r)
+                local transform = r.grip:IsA("Motor6D") and r.grip.Transform or CFrame.identity
+                r.handle.CFrame = handCF * r.grip.C0 * transform * r.grip.C1:Inverse()
+                r.handle.CanCollide = r.handleCanCollide
+                r.handle.Anchored = r.handleAnchored
+                zeroVelocity(r.handle)
+            end
+            restoreJoint("RightGrip", r.grip, r.gripParent, r.character)
         end
-        r.grip, r.handle = nil, nil
+        r.grip, r.handle, r.gripParent = nil, nil, nil
     end)
     log("stopped", was)
 end
@@ -269,13 +344,31 @@ local function startMode(newMode)
         end
         r.handle = handle
         r.grip = grip
+        r.gripParent = grip.Parent
         r.handleCanCollide = handle.CanCollide
+        r.handleAnchored = handle.Anchored
         handle.CanCollide = false
-        grip.Enabled = false
+        if not detachJoint("RightGrip", grip) then
+            handle.CanCollide = r.handleCanCollide
+            r.handle, r.grip, r.gripParent = nil, nil, nil
+            notify("Could not detach the tool grip locally.")
+            return
+        end
     else
-        r.shoulder.Enabled = false
-        r.elbow.Enabled = false
-        r.wrist.Enabled = false
+        local shoulderDetached = detachJoint("RightShoulder", r.shoulder)
+        local elbowDetached = detachJoint("RightElbow", r.elbow)
+        local wristDetached = detachJoint("RightWrist", r.wrist)
+        if not (shoulderDetached and elbowDetached and wristDetached) then
+            restoreJoint("RightShoulder", r.shoulder, r.parents.shoulder, r.character)
+            restoreJoint("RightElbow", r.elbow, r.parents.elbow, r.character)
+            restoreJoint("RightWrist", r.wrist, r.parents.wrist, r.character)
+            notify("Could not detach all arm joints locally.")
+            return
+        end
+        -- Prevent the loose arm from bumping the torso or changing its motion.
+        r.upper.CanCollide = false
+        r.lower.CanCollide = false
+        r.hand.CanCollide = false
     end
     mode = newMode
     log("started", newMode)
@@ -338,7 +431,8 @@ connect(UserInputService.InputEnded, function(input)
 end)
 
 connect(LocalPlayer.CharacterAdded, function(character)
-    mode = nil
+    stopMode()
+    rig = nil
     task.spawn(buildRig, character)
 end)
 if LocalPlayer.Character then
