@@ -16,8 +16,8 @@ local COLLIDER_NAME = "__AccessoryCollider"
 local ENABLE_SOUND_ID = "rbxassetid://452267918"
 -- true: colliders on body parts and accessories; false: accessories only.
 local INCLUDE_BODY_PARTS = true
--- Collision fidelity used for the colliders.
-local PRECISE_FIDELITY = Enum.CollisionFidelity.PreciseConvexDecomposition
+-- Collider accuracy; Default is cheaper, Precise can still fill small cavities.
+local COLLISION_FIDELITY = Enum.CollisionFidelity.PreciseConvexDecomposition
 -- Studs: players further from you than this keep no collider.
 local MAX_DISTANCE = 150
 -- Seconds between upkeep passes while the colliders are enabled.
@@ -101,15 +101,30 @@ local function shouldHaveCollider(part)
 	return true
 end
 
+local function createMeshPart(content)
+	for _, fidelity in ipairs({ COLLISION_FIDELITY, Enum.CollisionFidelity.Default }) do
+		local ok, meshPart = pcall(AssetService.CreateMeshPartAsync, AssetService, content, {
+			CollisionFidelity = fidelity,
+		})
+		if ok and meshPart then
+			return meshPart
+		end
+	end
+	return nil
+end
+
+-- a clone keeps the handle's Box collider, so build a new mesh at the wanted fidelity
 local function createCollisionShape(part)
 	if part:IsA("MeshPart") then
-		local clone = part:Clone()
-		for _, child in ipairs(clone:GetChildren()) do
-			child:Destroy()
+		local okContent, content = pcall(function()
+			return part.MeshContent
+		end)
+		local shape = createMeshPart(okContent and content or part.MeshId)
+		if shape then
+			shape.Size = part.Size
+			shape.CFrame = part.CFrame
+			return shape
 		end
-		clone.CollisionFidelity = PRECISE_FIDELITY
-		clone.CFrame = part.CFrame
-		return clone
 	end
 
 	local mesh = part:FindFirstChildWhichIsA("SpecialMesh")
@@ -117,13 +132,11 @@ local function createCollisionShape(part)
 		local okContent, content = pcall(function()
 			return Content.fromUri(mesh.MeshId)
 		end)
-		local okMesh, meshPart = pcall(AssetService.CreateMeshPartAsync, AssetService, okContent and content or mesh.MeshId, {
-			CollisionFidelity = PRECISE_FIDELITY,
-		})
-		if okMesh and meshPart then
-			meshPart.Size = meshPart.Size * mesh.Scale
-			meshPart.CFrame = part.CFrame * CFrame.new(mesh.Offset)
-			return meshPart
+		local shape = createMeshPart(okContent and content or mesh.MeshId)
+		if shape then
+			shape.Size = shape.Size * mesh.Scale
+			shape.CFrame = part.CFrame * CFrame.new(mesh.Offset)
+			return shape
 		end
 	end
 
